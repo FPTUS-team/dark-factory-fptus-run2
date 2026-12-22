@@ -1,7 +1,7 @@
 """Durability over HTTP (spec section 2): every answer the service has sent stays true after a
 restart that gave the process no chance to shut down (Popen.kill, i.e. kill -9).
 
-The service runs on a free port with its own DATA_DIR that survives the restarts.
+The service runs on port 8203 with its own DATA_DIR that survives the restarts.
 """
 from __future__ import annotations
 
@@ -13,10 +13,11 @@ import time
 import pytest
 
 from test_http_contract import (ADV, FEED, FLEET, HAVE_SERVER, OPS, SCANNER, T1, T2, Api, Server,
-                                expect, free_port)
+                                expect)
 
 pytestmark = pytest.mark.skipif(not HAVE_SERVER, reason="app/server.py is not in the tree yet")
 
+PORT = 8203
 
 
 class Life:
@@ -24,13 +25,12 @@ class Life:
 
     def __init__(self):
         self.dir = tempfile.mkdtemp(prefix="exposure-durable-")
-        self.port = free_port()
         self.server = None
         self.api = None
         self.starts = []
 
     def start(self):
-        self.server = Server(self.port, self.dir)
+        self.server = Server(PORT, self.dir)
         self.starts.append(self.server.start())
         self.api = Api(self.server)
         return self.api

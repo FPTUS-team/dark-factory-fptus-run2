@@ -8,9 +8,9 @@ freezes) and checks every answer against it, records the slowest response per en
 the 1 s limit, fires 50 concurrent requests and checks every answer, then kills the service
 without a shutdown and times its start to the first healthy response (limit 60 s).
 
-    python tools/stress.py [--port N] [--days 180] [--seed 1] [--url http://host:port]
+    python tools/stress.py [--port 8204] [--days 180] [--seed 1] [--url http://host:port]
 
-Without --url it starts the service itself (a free port, temporary DATA_DIR).  Exit status 0
+Without --url it starts the service itself (port 8204, temporary DATA_DIR).  Exit status 0
 means every check held and every limit was kept.
 """
 from __future__ import annotations
@@ -200,17 +200,10 @@ def respelling(eco: str, text: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------- service
-def free_port() -> int:
-    import socket
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 class Service:
     def __init__(self, port: int, url: str | None):
-        self.port = port or free_port()
-        self.url = url or f"http://127.0.0.1:{self.port}"
+        self.port = port
+        self.url = url or f"http://127.0.0.1:{port}"
         self.own = url is None
         self.dir = tempfile.mkdtemp(prefix="exposure-stress-")
         self.proc = None
@@ -512,7 +505,7 @@ def scan(cl, model, dep_id, running, day, rng=None):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=None, help="default: a free port")
+    ap.add_argument("--port", type=int, default=8204)
     ap.add_argument("--days", type=int, default=180)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--url")
