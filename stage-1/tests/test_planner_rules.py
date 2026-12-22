@@ -145,3 +145,27 @@ def test_random_fleets_obey_the_rules(policy, seed):
             ups = planner.plan(fleet, day, slots)
             check_rules(fleet, day, slots, ups)
             assert ups == planner.plan(fleet, day, slots)        # deterministic
+
+
+def pending_fleet(published):
+    # d1's package a has a closable exposure and one whose fix is not released yet; d2's
+    # package b has a closable exposure of the same weight
+    return FakeFleet(
+        [deployment("d1", {"a": "1.0.0"}), deployment("d2", {"b": "1.0.0"})],
+        {"a": ["1.0.0", "1.1.0"], "b": ["1.0.0", "1.1.0"]},
+        [advisory("A1", "a", [rng_range(None, "1.1.0")]),
+         advisory("A2", "a", [rng_range(None, "1.2.0")], published=published),
+         advisory("B1", "b", [rng_range(None, "1.1.0")])])
+
+
+def test_an_upgrade_that_a_coming_fix_would_repeat_goes_second():
+    fleet = pending_fleet(published=0)
+    assert [u["deployment_id"] for u in planner.plan(fleet, 1, 1)] == ["d2"]
+    ups = planner.plan(fleet, 1, 2)                               # rule 4: no slot left unused
+    assert sorted(u["deployment_id"] for u in ups) == ["d1", "d2"]
+    check_rules(fleet, 1, 2, ups)
+
+
+def test_an_old_unfixed_advisory_is_not_waited_for():
+    fleet = pending_fleet(published=0)
+    assert [u["deployment_id"] for u in planner.plan(fleet, 30, 1)] == ["d1"]

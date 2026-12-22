@@ -135,7 +135,7 @@ class Served:
 
     def __init__(self, port: int, policy: str):
         self.port = port
-        self.data = tempfile.TemporaryDirectory(prefix="exposure-measure-")
+        self.data = tempfile.TemporaryDirectory(prefix="exposure-measure-", ignore_cleanup_errors=True)
         env = {**os.environ, "PORT": str(port), "DATA_DIR": self.data.name}
         env.pop("EXPOSURE_PLANNER", None)
         if policy == "start":
@@ -195,9 +195,34 @@ def run_quarter(world_1, mode: str, port: int, seed: int, size: str, policy: str
         served.stop()
 
 
+_WORLD = None
+
+
+def _init(kickoff: str, params: list[str]) -> None:
+    """Worker start: load the simulator and set the planner's tunables."""
+    global _WORLD                                    # pylint: disable=global-statement
+    _WORLD, _ = load_world(kickoff)
+    from app import planner                          # pylint: disable=import-outside-toplevel
+    for item in params:
+        name, value = item.split("=", 1)
+        if not hasattr(planner, name):
+            raise SystemExit(f"app.planner has no tunable {name}")
+        setattr(planner, name, type(getattr(planner, name))(float(value)))
+
+
+def _job(task: tuple) -> dict:
+    """One quarter under one policy; a rule break or misreport is returned, not raised."""
+    mode, port, seed, size, policy = task
+    try:
+        return run_quarter(_WORLD, mode, port, seed, size, policy)
+    except Exception as error:                       # pylint: disable=broad-exception-caught
+        return {"loss": None, "broke": f"{type(error).__name__}: {error}"[:300]}
+
+
 def measure(args) -> int:
     """Print start_loss, loss and score per seed and the mean of each seed set."""
-    world_1, held = load_world(args.kickoff)
+    import concurrent.futures                        # pylint: disable=import-outside-toplevel
+    _, held = load_world(args.kickoff)
     cache = json.loads(CACHE.read_text()) if CACHE.is_file() else {}
     sets = {"tuning": TUNING, "heldout": HELDOUT}
     if args.seeds:
@@ -205,27 +230,36 @@ def measure(args) -> int:
     elif args.set != "both":
         sets = {args.set: sets[args.set]}
     status = 0
-    for name, rows in sets.items():
-        scores = []
-        print(f"== {name} ({args.mode})")
-        for seed, size in rows:
-            ident = f"{seed}/{size}"
+    # one worker's `--port` pair would collide in http mode: workers use consecutive pairs
+    with concurrent.futures.ProcessPoolExecutor(
+            max_workers=args.jobs, initializer=_init,
+            initargs=(args.kickoff, args.param)) as pool:
+        for name, rows in sets.items():
+            print(f"== {name} ({args.mode})")
             started = time.time()
-            if ident not in cache or args.refresh:
-                cache[ident] = run_quarter(world_1, args.mode, args.port, seed, size,
-                                           "start")["loss"]
-                CACHE.write_text(json.dumps(cache, indent=1))
-            start_loss = cache[ident]
-            try:
-                got = run_quarter(world_1, args.mode, args.port + 1, seed, size, "best")
-                loss, note = got["loss"], f"slowest call {got['slowest']} s"
-                score = held.quarter_score(loss, start_loss)
-            except Exception as error:               # pylint: disable=broad-exception-caught
-                loss, score, note, status = None, 0.0, f"BROKE {type(error).__name__}: {error}", 1
-            scores.append(score)
-            print(f"seed {seed:>4} {size:<8} start_loss {start_loss:>12} loss {loss!s:>12} "
-                  f"score {score:>5}  {note}  ({time.time() - started:.0f} s)", flush=True)
-        print(f"-- {name} mean score {sum(scores) / len(scores):.2f}", flush=True)
+            need = [(args.mode, args.port + 2 * i, seed, size, "start")
+                    for i, (seed, size) in enumerate(rows)
+                    if f"{seed}/{size}" not in cache or args.refresh]
+            for task, got in zip(need, pool.map(_job, need)):
+                if got["loss"] is None:
+                    raise SystemExit(f"the starting policy broke on {task[2:4]}: {got['broke']}")
+                cache[f"{task[2]}/{task[3]}"] = got["loss"]
+            CACHE.write_text(json.dumps(cache, indent=1))
+            tasks = [(args.mode, args.port + 2 * i + 1, seed, size, "best")
+                     for i, (seed, size) in enumerate(rows)]
+            scores = []
+            for (seed, size), got in zip(rows, pool.map(_job, tasks)):
+                start_loss = cache[f"{seed}/{size}"]
+                if got["loss"] is None:
+                    score, status, note = 0.0, 1, f"BROKE {got['broke']}"
+                else:
+                    score = held.quarter_score(got["loss"], start_loss)
+                    note = f"slowest call {got['slowest']} s"
+                scores.append(score)
+                print(f"seed {seed:>4} {size:<8} start_loss {start_loss:>12} loss "
+                      f"{got['loss']!s:>12} score {score:>5}  {note}", flush=True)
+            print(f"-- {name} mean score {sum(scores) / len(scores):.2f} "
+                  f"({time.time() - started:.0f} s)", flush=True)
     return status
 
 
@@ -239,6 +273,9 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8301,
                         help="start policy's port; the planner under test uses port + 1")
     parser.add_argument("--kickoff", default=os.environ.get("EXPOSURE_KICKOFF", DEFAULT_KICKOFF))
+    parser.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                        help="set a tunable of app.planner for this run (in process only)")
+    parser.add_argument("--jobs", type=int, default=4, help="quarters played at once")
     parser.add_argument("--refresh", action="store_true", help="replay the start policy too")
     return measure(parser.parse_args())
 

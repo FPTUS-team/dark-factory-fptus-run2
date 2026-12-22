@@ -22,8 +22,14 @@ BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))          # §9: severity floor, 
 EXPLOITED, OVERDUE = 10, 5                                # §11
 MEAN_EXPLOIT_DELAY = 10.0                                 # days; the feed's exploit pattern
 # Tunables of the best policy (measured with tools/measure.py).
-MIN_HORIZON = 1          # fewest days an upgrade is assumed to save
+MIN_HORIZON = 4          # fewest days an upgrade is assumed to save
 EXTRA_WAIT = 0           # days added to the wait until the deployment's next window
+EXPLOIT_SCALE = 1.0      # weight of the chance that an advisory is flagged exploited later
+OVERDUE_LOOK = 1         # 1: price in exposures turning overdue inside the horizon
+OPEN_SCALE = 1.0         # weight of exposures an upgrade would open
+VERSION_HORIZON = 4      # days over which target versions are compared
+PENDING_DAYS = 3         # an advisory published this recently with no fix released is waiting
+PENDING_COST = 2.0       # share of a slot's worth an upgrade loses when a waiting fix is due
 
 _NUMBERS = re.compile(r"\d+")
 
@@ -84,6 +90,7 @@ class _View:
         self._by_package: dict[str, list[dict]] = {}
         self._parsed: dict[str, tuple] = {}
         self._cover: dict[tuple, frozenset] = {}
+        self._candidates: dict[str, list] = {}
 
     def windowed(self, deployment_id: str) -> bool:
         """Whether `day` is in the deployment's windows (§3)."""
@@ -109,6 +116,20 @@ class _View:
             self._cover[at] = frozenset(a["advisory_id"] for a in self.advisories_of(package)
                                         if covers(self.parsed(a), key))
         return self._cover[at]
+
+    def candidates(self, package: str) -> list[tuple[tuple, str, frozenset]]:
+        """(key, text, covering advisory ids) of the released versions of `package`, newest
+        first, keeping only the newest of each distinct cover set (an older one with the same
+        cover never beats it)."""
+        if package not in self._candidates:
+            seen, found = set(), []
+            for key, text in reversed(self.versions(package)):
+                cover = self.cover(package, key)
+                if cover not in seen:
+                    seen.add(cover)
+                    found.append((key, text, cover))
+            self._candidates[package] = found
+        return self._candidates[package]
 
     def versions(self, package: str) -> list[tuple[tuple, str]]:
         """(key, text) of the released versions of `package`, oldest first."""
@@ -188,7 +209,7 @@ class _Expect:
                         if at > published else 0.0
                 now = cdf(self.day)
                 chance = (cdf(self.day + ahead) - now) / (1 - now) if now < 1 else 0.0
-                value = 1 + (EXPLOITED - 1) * chance
+                value = 1 + (EXPLOITED - 1) * chance * EXPLOIT_SCALE
             self._factor[key] = value
         return self._factor[key]
 
@@ -200,7 +221,7 @@ class _Expect:
             severity, total = advisory["severity"], 0.0
             for ahead in range(days):
                 total += criticality * severity * self.exploit_factor(advisory, ahead) \
-                    * (OVERDUE if self.day + ahead > due else 1)
+                    * (OVERDUE if (self.day + ahead if OVERDUE_LOOK else self.day) > due else 1)
             self._loss[memo] = total
         return self._loss[memo]
 
@@ -226,26 +247,35 @@ def plan_best(fleet, day: int, slots: int) -> list[dict]:
         horizon = max(MIN_HORIZON, _wait(deployment["windows"], day) + EXTRA_WAIT)
         running = vkey(rows[0]["version"])
         criticality = deployment["criticality"]
-        versions = [(k, v) for k, v in view.versions(package) if k > running]
+        versions = [c for c in view.candidates(package) if c[0] > running]
         if not versions:
             continue
         held = {row["advisory_id"]: row for row in rows}
         before = view.cover(package, running)
-        best = None
-        for key, version in reversed(versions):                  # newest first: ties go newest
-            after = view.cover(package, key)
-            shut = [aid for aid in held if aid not in after]
-            if not shut:
-                continue                                   # closes nothing: not a candidate
-            closed = sum(expect.loss(criticality, view.advisory(aid), held[aid]["fix_by"],
-                                     horizon) for aid in shut)
+
+        def gain(after: frozenset, days: int) -> float:
+            closed = sum(expect.loss(criticality, view.advisory(aid), held[aid]["fix_by"], days)
+                         for aid in held if aid not in after)
             opened = sum(expect.loss(criticality, view.advisory(aid),
-                                     day + fix_days(view.advisory(aid)["severity"]), horizon)
+                                     day + fix_days(view.advisory(aid)["severity"]), days)
                          for aid in after - before)
-            gain = closed - opened
-            if best is None or gain > best[0]:
-                best = (gain, key, version)
+            return closed - OPEN_SCALE * opened
+
+        best = None
+        for key, version, after in versions:                       # newest first: ties go newest
+            if all(aid in after for aid in held):
+                continue                                   # closes nothing: not a candidate
+            value = gain(after, VERSION_HORIZON)
+            if best is None or value > best[0]:
+                best = (value, key, version, after)
         if best:
-            options.append((-best[0], deployment_id, package, best[2]))
+            waiting = PENDING_COST and any(
+                day - view.advisory(aid)["published_day"] <= PENDING_DAYS
+                and all(aid in after for _, _, after in versions) for aid in held)
+            options.append((-gain(best[3], horizon), deployment_id, package, best[2],
+                            bool(waiting)))
     options.sort()
-    return [{"deployment_id": d, "package": p, "version": v} for _, d, p, v in options[:slots]]
+    if PENDING_COST and any(o[4] for o in options):
+        mu = -options[min(slots, len(options)) - 1][0]            # what the last slot is worth
+        options = sorted((o[0] + PENDING_COST * mu if o[4] else o[0], *o[1:]) for o in options)
+    return [{"deployment_id": d, "package": p, "version": v} for _, d, p, v, _w in options[:slots]]
