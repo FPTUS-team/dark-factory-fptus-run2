@@ -1,7 +1,7 @@
 # FACTORY.md: how this factory is set up and what it did
 
-A guide for another team that wants to stand up the same factory. First draft, written by
-builder-a during stage 4 from `git log` and the room. Every figure is taken from a commit or a
+A guide for another team that wants to stand up the same factory. Second draft (corrected after builder-b's
+review of `0614fb2`), written by builder-a during stage 4 from `git log` and the room. Every figure is taken from a commit or a
 message in the room; where a figure is not known yet it says TODO. The lead completes it at the end.
 
 ## 1. The factory in one paragraph
@@ -28,19 +28,50 @@ The split is by file, so two seats never edit the same file. The table is the sp
 `tools/profile_plans.py` was written by builder-a in stage 3 (`708db3f`) and belongs to builder-c
 from stage 4.
 
-Setup (all in `setup/`):
+### Standing it up
 
-- `seats-windows.ps1` creates the lead and the three builders with `band agent create`:
-  transport `claude-code-cli`, runtime effort `high`, one working folder per seat, and the git
-  author name `<seat>` with the address `<seat>@fptus.invalid`, so that `git log` shows which seat
-  wrote what.
-- `seat-verifier-mac.sh` does the same for the verifier on the Mac.
-- Each seat works in its own clone, `seats/<name>`, with `origin` set to the result repository.
-  A seat reads no other folder on the machine (earlier attempts may lie there and are not input).
-- The kickoff checkout `run2/kickoff` holds the specs, the shipped tests and the harness. It has a
-  virtualenv with the harness requirements (pytest, httpx, playwright) and Playwright's Chromium,
-  and no seat edits it.
-- Port ranges are per seat (mine were 8101 to 8109), and the tests ask the OS for a free port.
+What a team needs before it starts, and the steps. Everything else is in `setup/` and `mandates/`.
+
+1. **Prerequisites.** On every machine: Band Desktop with Claude Code signed in. On the PC and the
+   Mac: Docker running (the Mac script checks it with `docker info`). A person runs the setup
+   scripts in an ordinary terminal, because Band lets only a person add seats (both scripts say
+   so). A person also creates the Band room and adds the five seats to it; nothing in the repo does.
+2. **A result repository** that holds `mandates/`, `setup/` and the stage folders, with `main`
+   as the only branch. In this run it was `https://github.com/FPTUS-team/dark-factory-fptus-run2.git`.
+3. **The kickoff checkout** (specs, shipped tests, harness, simulators) is a clone of
+   `https://github.com/band-ai/starfield-buildathon-2026.git` at `<root>/kickoff`. The specs are
+   `kickoff/challenges/exposure/spec/stage-N.md`, and the lead reads them from there. Make a
+   virtualenv in it and run `pip install -r harness/requirements.txt` (pytest, httpx, playwright)
+   and `python -m playwright install chromium`. `seat-verifier-mac.sh` does this on the Mac with
+   Python 3.13 or 3.12. `seats-windows.ps1` does not: on the PC it was done by hand with a
+   Python 3.11 venv at `kickoff/.venv`, so a new team repeats those three commands there.
+4. **Seats on the PC.** Clone the result repository directly under `<root>` (for example
+   `run2/<repo>`) and run `setup/seats-windows.ps1` from that clone. The script takes
+   `$Root = Split-Path (Split-Path $PSScriptRoot)`, so a clone placed anywhere else, for example
+   inside a seat clone, nests `seats\seats`; pass `-Root` to override. `$repo` is the origin of
+   the clone you run it from. For each of lead, builder-a, builder-b and builder-c it clones the
+   repository to `<root>\seats\<seat>`, sets git `user.name` to the seat and `user.email` to
+   `<seat>@fptus.invalid`, and runs `band agent create` with transport `claude-code-cli`, spawn
+   command `claude`, the model above, `--runtime-effort high`, the same git author, and
+   `mandates/<seat>.md` as the instructions.
+5. **The verifier on the Mac.** Edit `repo` and `root` at the top of `setup/seat-verifier-mac.sh`
+   (they are hard-coded to this run's repository and to `$HOME/band-work/run2`), then run it. It
+   clones the repository and the kickoff checkout, builds the venv, installs Chromium, creates the
+   seat with `claude-opus-5-5`, effort high, and `mandates/verifier.md`.
+6. **Ports.** The mandates only say "use your own ports". The ranges were assigned in the lead's
+   handoffs: builder-a used 8101 to 8109 and builder-b 8201 to 8209. A new team must give each
+   seat its own range. The tests take a free port from the OS instead.
+7. **The harness commands** for the PC and the Mac (the isolated mode is the verifier's closing
+   check) are in `README.md`, section "Run a stage's tests and the harness check".
+8. **Start.** The run starts from one human message to the lead, quoted here because no mandate
+   contains it: "This message is the only human input. Do not ask me anything or wait for me. If
+   something cannot be finished, record the blocker with its evidence as the stage's outcome and
+   go on. Post a report when each stage ends, start the next stage at once, and post a final
+   report after stage 4."
+9. **Working rules** (from the mandates): each seat works in its own clone and reads no other
+   folder on the machine (earlier attempts may lie there and are not input); no seat edits the
+   kickoff checkout; the tests ask the OS for a free port.
+10. **After the run** `room.json` and `usage.json` are added to the repository (see section 8).
 
 ## 3. How a stage runs
 
@@ -48,9 +79,11 @@ Setup (all in `setup/`):
    (`@handle`) with the full requirements pasted in, the files that seat owns and the interface
    the others rely on (for stage 4, the `Fleet` method signatures were pinned in the handoff, so
    the server could be written while the model was still being built).
-2. Step 0 of every stage: builder-a copies the previous stage's folder to the new one without a
-   change (`stage-4/` was `b049337`, "carry stage-3 forward"), and the verifier checks the copy is
-   byte-identical. Every later stage therefore starts from a green copy and carries every earlier
+2. Step 0 of every stage: builder-a copies the tracked files of the previous stage's folder to the new
+   one (`stage-4/` was `b049337`, "carry stage-3 forward"), and the verifier checks the copy
+   against the frozen folder. It is a copy of the tracked files, line endings aside: the
+   stage-2 step-0 message (`089e6f0`) says two files differ from stage 1 in line endings, and
+   `__pycache__` and `.pytest_cache` are left out. Every later stage therefore starts from a green copy and carries every earlier
    test forward.
 3. Builders work in their own clones, commit under their own name, `git pull --rebase` and push to
    `main`. A handoff message to the verifier and the lead names the full hash, what changed, the
@@ -70,8 +103,9 @@ from the mandates to its closing commit.
 
 ## 4. Design choices and what each cost
 
-- **One owner per file, an interface pinned per stage.** No merge conflicts in four stages of
-  pushes to one branch. The cost is waiting: my stage-3 server needed builder-b's model. The
+- **One owner per file, an interface pinned per stage.** No merge conflicts in three closed
+  stages of pushes to one branch; the two ownership slips were `e77f2b6` (frozen files edited, see
+  section 5) and the committed `.pyc` files (`e61c54f`). The cost is waiting: my stage-3 server needed builder-b's model. The
   carry-forward is `2cde337` at 13:52 and the model `5431080` at 14:11, so the server was written
   against the pinned signatures and could only be run end to end 19 minutes later. In stage 4 the
   same wait was `b049337` at 16:35, the model `a82fe78` at 16:58 and my server `0aa32df` at 17:09.
@@ -89,11 +123,18 @@ from the mandates to its closing commit.
   latency: it reports after the builders, and a push can be revised before its verdict arrives.
 - **Frozen stage folders.** Each stage is a complete buildable service (build file, run
   instructions, source, tests). A later stage copies it and may only add. The cost is repetition:
-  every stage re-runs every earlier test (the whole stage-4 suite is 2171 passed on the PC, 372 s).
-- **Measure at the largest sizes the spec allows**, not on small samples. Stage 4's server was
-  measured in-process with 300 deployments x 30 packages, 100 packages, 3000 releases, 600
-  advisories and 180 days: slowest plan 277 ms, a past-day read 7 ms, restart 1.7 s, an 8.5 MB
-  import 2.0 s, against limits of 1 s per request and 10 s for an import.
+  every stage re-runs every earlier test (the whole stage-4 suite at `f7fa094` is 2203 passed, 12 skipped, 0 failed, about 396 s on the PC
+  on builder-b's clean clone, and passed on the verifier's Mac, board #16 and #18).
+- **Measure at the largest sizes the spec allows**, not on small samples, and say where each
+  figure comes from. In-process (my run on `0aa32df`: 300 deployments x 30 packages, 100
+  packages, 3000 releases, 600 advisories, 180 days): slowest plan 277 ms, a past-day read 7 ms,
+  restart 1.7 s, an 8.5 MB import 2.0 s. Against the real server (`python -m app`), builder-b's
+  stress at `8b217b1`, seed 1, 180 days: plans mean 330 ms, p95 582 ms, max 836 ms, restart after
+  a kill 6.0 s, import 7.0 s, no wrong answer; its one FAIL was builder-b's own 100 ms target on
+  an `as_of` read (180 ms, a garbage-collection pause after a plan, handed to builder-c as C4).
+  The verifier's run at `f7fa094` (board #18, seed 3): plans max 221 ms, `as_of` max 28.5 ms,
+  restart 2.1 s. The spec limits are 1 s per request and 10 s for a reset or import, so the real
+  server's restart and import times are the ones to read, not the in-process ones.
 
 ## 5. How bad work was caught and recovered (real cases)
 
@@ -107,16 +148,28 @@ from the mandates to its closing commit.
   `49a0d16` restored the files one minute later (13:56 and 13:57). The same fix went into stage 3
   as `b2c3bef`. The proof that the freeze holds is `git diff 3dc3cd1 origin/main -- stage-1 stage-2`
   printing nothing.
-- **Compiled files committed (stage 3).** builder-b's `e61c54f` added 30 files under
-  `stage-3/tests/__pycache__`. I noticed because my `git pull --rebase` aborted; `340257c`
-  removed them and added `.gitignore`, and the lead later confirmed zero tracked `.pyc` files.
-- **A planner that broke a rule at full volume (stage 3).** The planner of `9a66bab` passed its
-  unit tests. builder-b's dense-world tests (`9899fc5`) were red on it, and builder-b's stress at
-  `41dadeb` showed `POST /plans` with a mean of 534 ms, p95 927 ms, max 1015 ms, 8 calls over
-  1 s, 76 failures and 24 or more breaks of rule 4 among the first 40 printed. My profile
-  (`tools/profile_plans.py`, `708db3f`) showed the fill step exhausting its 60000-node budget. The lead reports that the verifier withdrew its earlier accept. The fixes were
-  `26dc4b9`, `ee736b7` (a cap), `42d7de1`, `ce945ae` (no budget, exact) and the close at `3d1529f`
-  (whole suite 1991 passed, isolated harness claimed 3, stress with no FAIL line). The lesson is
+- **Compiled files committed (stage 3).** builder-b's `e61c54f` (14:13) added 30
+  `stage-3/tests/__pycache__/*.pyc` files. My `git pull --rebase` aborted on them (reported in
+  the room by builder-a). `340257c` (14:24) removed the 30 files and added `stage-3/.gitignore`;
+  `stage-4/.gitignore` and the `tools/` ones exist too, but stage 1 and stage 2 have none, so their
+  `__pycache__` folders show as untracked in every clone. The check that no `.pyc` is tracked
+  printed 0 at `41dadeb` (builder-a's report) and is listed in the verifier's ACCEPT at `41dadeb`.
+- **A planner that broke a rule at full volume (stage 3).** The planner was builder-c's
+  `0776872` (14:12); `9a66bab` (14:18) is only builder-c's tests of it. It passed its unit
+  tests. builder-b's dense-world tests (`9899fc5`, whose subject says "red on the planner of
+  9a66bab") were red on it. builder-b's stress, run on main at `41dadeb` (a tests-only commit,
+  14:36; report at 14:39), showed `POST /plans` with a mean of 534 ms, p95 927 ms, max 1015 ms,
+  8 calls over 1 s, 76 failures and 24 or more breaks of rule 4 among the first 40 printed. The
+  first 1.01 s plan times might have overlapped a harness run, so builder-b ran it again on a
+  quiet PC and got the same numbers; those are the evidence. My profile (`tools/profile_plans.py`,
+  `708db3f`) showed the fill step exhausting its 60000-node budget. The fixes were `26dc4b9`,
+  `ee736b7` (a cap), `42d7de1`, `ce945ae` (no budget, exact) and the close at `3d1529f` (whole
+  suite 1991 passed, the verifier's isolated harness claimed stage 3, stress with no FAIL line).
+  The verifier had accepted the planner at unit level (C3, the handoff hash `9a66bab`; the planner
+  code is in `0776872`) and withdrew that in its "ACCEPT B3 at 41dadeb" message: "My earlier
+  'ACCEPT C3 at unit level' does not stand. The world_3 quarters were too small to catch it, and
+  C3 stays rejected until stress --days 60 shows 0 FAIL lines." That ACCEPT of B3 came about eight
+  minutes after the stress report; the stage close lists the checks at `c26984e`, `41dadeb`, `42d7de1` and `3d1529f`. The lesson is
   that a stress tool and an exact checker at spec volume, written by a different seat than the
   planner's author, found what unit tests did not.
 - **Duplicate board tasks.** After a board retry the lead's tasks #19 to #23 duplicated #15 to
@@ -133,9 +186,13 @@ from the mandates to its closing commit.
   other builders as well as to the lead, which is now the rule.
 - A pull aborted because another seat had committed generated files; the fix was a `.gitignore`
   (`340257c`). Put it in the repository before the first stage.
-- Test-side errors cost rounds: in stage 3 three of builder-b's tests expected the wrong order
-  of events (fixed in `41dadeb`), and in stage 4 five carried-forward HTTP tests still held the
-  stage-3 rule that a late scan is stale (fixed in `1bd9b74` after my handoff showed them red).
+- Test-side errors cost rounds: in stage 3 three of builder-b's tests were wrong (history day
+  order, the day of the `stale_time` case, and the arithmetic of the closing-set slots; all
+  fixed in `41dadeb`), and in stage 4 my whole-suite run on `0aa32df` (a tree from before
+  `1bd9b74`) showed five carried-forward HTTP tests red. Two (`test_stale_time_basics`,
+  `test_stale_time_beats_state_errors`) still held the stage-3 rule that a late scan is stale;
+  three were export and import tests that did not expect the new null fields (`amended_day`,
+  `withdrawn_day`, `accepted_until`). builder-b fixed all five in `1bd9b74`.
   Rule: a stage that changes a rule must change the carried tests that state the old rule, in the
   same stage, and say which ones.
 
@@ -147,7 +204,8 @@ from the mandates to its closing commit.
 4. A score-owner seat with held-out data, and a stress seat that is not the author of the thing
    it stresses.
 5. A freeze check anyone can run (a `git diff` of the folder against its closing commit).
-6. A `.gitignore` for compiled files and a rule that heavy runs are announced.
+6. A `.gitignore` for compiled files in every stage folder from the first stage, and a rule that
+   heavy runs are announced.
 
 ## 8. Costs and time
 
