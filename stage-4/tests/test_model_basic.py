@@ -62,7 +62,8 @@ def test_advisory_publish_and_exploit():
     assert got == {"advisory": {
         "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
         "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75,
-        "likelihood": 100, "published_day": 3, "exploited_day": None}}
+        "likelihood": 100, "published_day": 3, "exploited_day": None,
+        "amended_day": None, "withdrawn_day": None}}
     assert f.day == 3 and f.advisory_exists("A1") and not f.advisory_exists("A2")
     e = err(f.publish, adv(day=4))
     assert (e.status, e.code) == (409, "already_exists")

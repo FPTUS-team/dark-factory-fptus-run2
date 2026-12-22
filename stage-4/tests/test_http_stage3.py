@@ -593,7 +593,7 @@ def test_exposures_as_they_stood(api):
                                      "ecosystem": "wren", "package": "libz",
                                      "version": "1.0.0", "via": via or ["libz"],
                                      "opened_day": 2, "fix_by": 9, "exploited": False,
-                                     "overdue": False, **kw}
+                                     "overdue": False, "accepted_until": None, **kw}
     assert api.exposures(as_of=0) == []
     assert api.exposures(as_of=1) == []
     assert api.exposures(as_of=2) == [row("d1", ["api"]), row("d3")]

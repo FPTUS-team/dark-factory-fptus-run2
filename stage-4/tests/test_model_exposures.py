@@ -16,7 +16,7 @@ def test_scan_opens_and_matches_shipped_example():
     assert rows(f) == [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
                         "package": "libz", "version": "1.0.0", "via": ["libz"],
                         "opened_day": 0, "fix_by": 30,
-                        "exploited": False, "overdue": False}]
+                        "exploited": False, "overdue": False, "accepted_until": None}]
 
 
 def test_publication_opens_for_deployments_already_running():

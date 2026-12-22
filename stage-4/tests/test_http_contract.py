@@ -940,7 +940,8 @@ def test_release_and_advisory_bodies(api):
     assert a.body == {"advisory": {
         "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
         "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75,
-        "likelihood": 100, "published_day": 3, "exploited_day": None}}
+        "likelihood": 100, "published_day": 3, "exploited_day": None,
+        "amended_day": None, "withdrawn_day": None}}
     expect(api.advisory(day=4), 409, "already_exists")
     e = expect(api.post(FEED, "/advisories/A1/exploited", {"day": 9}), 200)
     assert e.body["advisory"]["exploited_day"] == 9 and e.body["advisory"]["published_day"] == 3
@@ -1012,7 +1013,8 @@ def test_the_shipped_example(api):
     assert listed == {"exposures": [{
         "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
         "version": "1.0.0", "via": ["libz"],
-        "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False}],
+        "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False,
+        "accepted_until": None}],
         "has_more": False}
 
 
@@ -1127,7 +1129,7 @@ def test_exposure_rows_carry_exactly_the_documented_fields(api):
     api.scan("d1", 0, {"libz": "1.0.0"})
     (e,) = api.exposures()
     assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via",
-                      "opened_day", "fix_by", "exploited", "overdue"}
+                      "opened_day", "fix_by", "exploited", "overdue", "accepted_until"}
 
 
 # -------------------------------------------------------------------------- summary (§11)
