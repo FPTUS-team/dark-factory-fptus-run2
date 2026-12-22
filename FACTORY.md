@@ -2,7 +2,8 @@
 
 A guide for another team that wants to stand up the same factory. Final draft (corrected after builder-b's
 review of `0614fb2`, completed after stage 4 closed), written by builder-a during stage 4 from `git log` and the room. Every figure is taken from a commit or a
-message in the room; where a figure is not known yet it says so. All four stages are closed.
+message in the room; where a figure is not known yet it says so. All four stages are closed. The team (people, not seats) added
+section 9 and the exact dispatch-to-report time in section 8 after the final report.
 
 ## 1. The factory in one paragraph
 
@@ -253,3 +254,27 @@ working folder is one of the four PC seat folders. The Mac figures come from
 the closing verdict about 19:16. The stages therefore took about 0 h 37, 0 h 35, 2 h 34 and
 2 h 37. The time of stages 3 and 4 went mostly into the planner at full volume: the rule-4 budget,
 plan speed and the garbage-collection tail (section 5).
+
+From the one human message (05:34:40 UTC) to the lead's final report (12:20:10 UTC) the run took
+6 h 45 min. The activity above starts a few minutes earlier because each seat was tested before the
+dispatch.
+
+## 9. The practice run, and what people did
+
+Added by the team after the final report.
+
+**This is our second full run.** On 19 December the same team ran the same track with another
+factory, and that repository was our first submission. We count it as practice. Nothing of it was
+given to these seats: the room, the repository and the seats' memory started empty, and the mandates
+tell a seat to read no folder but its own clone. What we changed because of it:
+
+| Practice run, 19 December | This run, 22 December |
+|---|---|
+| Mixed models; the three builders shared a second provider's quota that we could not see | One model family on one quota that we could watch |
+| All three builders ran out at the stage 4 handoff, and the run stood still for 2 h 30 min | No stop for quota |
+| A second human message was needed to wake it | One human message, the dispatch |
+
+**What people did during this run.** We sent the dispatch and then only watched. Outside the room we
+asked our other projects on the same quota and on the same PC to work lightly while the seats ran,
+and we ran one extra comparison of the closed stages on a clone of our own. A team that copies this
+factory should plan for that quota: all five seats draw on one subscription.

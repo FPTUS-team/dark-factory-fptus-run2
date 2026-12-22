@@ -4,10 +4,14 @@
 - Track: Exposure
 - Factory: one lead, three builders and one verifier, in one Band room on two machines
 
-`mandates/` holds each seat's standing instructions. `stage-1/` to `stage-4/` are written by
-the seats during the submitted run. `FACTORY.md`, `room.json` and `usage.json` are added when
-the run ends. `FACTORY.md` describes the factory itself: its seats, how a stage runs, what it
-cost and how it catches bad work.
+- Video (4 minutes): https://youtu.be/Yqf9FikiErc
+- Slides: [slides/FPTUS-dark-factory.pdf](slides/FPTUS-dark-factory.pdf)
+
+`mandates/` holds each seat's standing instructions and `setup/` the two scripts that create the
+seats. `stage-1/` to `stage-4/` were written by the seats during the submitted run, from one human
+message. `room.json` is the full record of the Band room and `usage.json` the token usage.
+`FACTORY.md` describes the factory itself: its seats, how a stage runs, what it cost and how it
+catches bad work.
 
 ## The service
 
