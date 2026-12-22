@@ -22,8 +22,8 @@ from .errors import ApiError
 from .journal import Journal
 
 FORMAT = "exposure-state"
-FORMAT_VERSION = 2          # what an export writes
-IMPORT_VERSIONS = (1, 2)    # 1 is the stage-1 service's export
+FORMAT_VERSION = 3          # what an export writes
+IMPORT_VERSIONS = (1, 2, 3)  # 1 and 2 are the stage-1 and stage-2 services' exports
 MAX_BODY = 256 * 1024 * 1024      # state transfer
 SMALL_BODY = 1024 * 1024           # every other request
 KEY_MAX = 200
@@ -79,7 +79,7 @@ OPS = {
                                                   team_id=a["team_id"])),
     "release": (validate.release, 201,
                 lambda f, ids, a, up: f.release(a["ecosystem"], a["package"], a["version"],
-                                                a["day"])),
+                                                a["day"], requires=a["requires"])),
     "yank": (validate.yank, 200,
              lambda f, ids, a, up: f.yank(a["ecosystem"], a["package"], a["version"],
                                           a["day"])),
@@ -108,10 +108,13 @@ def _upgrades(listed):
             for u in listed]
 
 
+LATER_FIELDS = ("ecosystem", "requires", "via")   # what stage 2 and stage 3 added to answers
+
+
 def _without_ecosystem(value):
-    """`value` without any "ecosystem" key: what a stage-1 service would have answered."""
+    """`value` without the fields later stages added: what an earlier service answered."""
     if isinstance(value, dict):
-        return {k: _without_ecosystem(v) for k, v in value.items() if k != "ecosystem"}
+        return {k: _without_ecosystem(v) for k, v in value.items() if k not in LATER_FIELDS}
     if isinstance(value, list):
         return [_without_ecosystem(v) for v in value]
     return value
@@ -181,10 +184,10 @@ class Service:
 
     # -- replaying ---------------------------------------------------------------------------
 
-    def _replay(self, lines: list[str], strict: bool = False, legacy: bool = False):
+    def _replay(self, lines: list[str], strict: bool = False, stage: int = FORMAT_VERSION):
         """The fleet and idempotency table a journal's lines describe. `strict` (an import)
-        also demands that every record is what this service would have written; `legacy`
-        that it is what the stage-1 service would have written."""
+        also demands that every record is what this service would have written; `stage` is
+        the service whose records they must be (1, 2 or this one, 3)."""
         fleet, idem = None, {}
         for line in lines:
             rec = json.loads(line)
@@ -192,13 +195,16 @@ class Service:
                 raise ValueError("a record is not an object")
             kind = rec.get("t")
             if strict:
-                shape = {"reset": {"t", "body"}, "idem": RECORD_KEYS,
+                shape = {"reset": {"t", "body"}, "idem": RECORD_KEYS, "floor": {"t"},
                          "op": RECORD_KEYS | ({"upgrades"} if "upgrades" in rec else set())}
                 if kind not in shape or set(rec) != shape[kind]:
                     raise ValueError("a record has other fields than this service writes")
             if kind == "reset":
                 fleet = self.make_fleet(validate.reset(rec["body"]))
                 idem = {}
+                continue
+            if kind == "floor" and fleet is not None and stage == FORMAT_VERSION:
+                fleet.history_floor = fleet.day      # what came before is not itself readable
                 continue
             if kind not in ("op", "idem") or fleet is None:
                 raise ValueError("a record is out of place")
@@ -214,8 +220,11 @@ class Service:
                 if name not in OPS:
                     raise ValueError("a record names no operation")
                 validator, want, call = OPS[name]
-                if legacy and (name in ("yank", "freeze") or '"ecosystem"' in dumps(req)
-                               or '"ecosystem"' in dumps(resp)):
+                if stage < 3 and ('"requires"' in dumps(req) or '"requires"' in dumps(resp)
+                                  or '"via"' in dumps(resp)):
+                    raise ValueError("an earlier service writes no such record")
+                if stage < 2 and (name in ("yank", "freeze") or '"ecosystem"' in dumps(req)
+                                  or '"ecosystem"' in dumps(resp)):
                     raise ValueError("a stage-1 service writes no such record")
                 args = validator(req)
                 if strict and args["day"] < fleet.day:
@@ -291,25 +300,29 @@ class Service:
 
     def _read(self, name, ids, query, role, team):
         fleet = self.fleet
-        if name == "get_deployment":
-            return fleet.deployment(ids["deployment_id"])
         if name == "get_advisory":
             return fleet.advisory(ids["advisory_id"])
-        if name == "summary":
-            return fleet.summary()
         asked = parse_qs(query, keep_blank_values=True)
         flat = {}
         for key, values in asked.items():
-            if len(values) > 1 and key in ("deployment_id", "limit", "after", "ecosystem"):
+            if len(values) > 1 and key in ("deployment_id", "limit", "after", "ecosystem",
+                                           "as_of"):
                 validate.fail(f"{key} is given twice")
             flat[key] = values[0]
+        if name == "get_deployment":
+            return fleet.deployment(ids["deployment_id"], as_of=validate.as_of_query(
+                flat, fleet.history_floor, fleet.day))
+        if name == "summary":
+            return fleet.summary(as_of=validate.as_of_query(
+                flat, fleet.history_floor, fleet.day))
         deployment_id = flat.get("deployment_id")
         if deployment_id is not None:
             self._own_deployment(deployment_id, role, team)
-        args = validate.exposure_query(flat)
+        args = validate.exposure_query(flat, fleet.history_floor, fleet.day)
         return fleet.exposures(team_id=team if role == "team" else None,
                                deployment_id=deployment_id, ecosystem=args["ecosystem"],
-                               limit=args["limit"], after=args["after"])
+                               limit=args["limit"], after=args["after"],
+                               as_of=args["as_of"])
 
     # -- mutations ---------------------------------------------------------------------------
 
@@ -406,7 +419,15 @@ class Service:
         if document.get("checksum") != checksum(lines, document.get("day"), document["version"]):
             validate.fail("the checksum of the records does not match")
         try:
-            fleet, idem = self._replay(lines, strict=True, legacy=document["version"] == 1)
+            if document["version"] < 3 and any(
+                    isinstance(r, dict) and r.get("t") == "floor" for r in document["records"]):
+                raise ValueError("an earlier service writes no such record")
+            if document["version"] < 3:
+                fleet, idem = self._replay(lines, strict=True, stage=document["version"])
+                lines = lines + [dumps({"t": "floor"})]     # nothing before this is readable
+                fleet.history_floor = fleet.day
+            else:
+                fleet, idem = self._replay(lines, strict=True)
         except Exception as exc:  # pylint: disable=broad-except
             validate.fail(f"the document cannot be restored: {type(exc).__name__}")
         if document.get("day") != (fleet.day if fleet is not None else 0):

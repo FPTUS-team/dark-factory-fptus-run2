@@ -1,10 +1,10 @@
-# Exposure, stage 1
+# Exposure, stage 3
 
 Build and start the service (Docker only; nothing else to install):
 
 ```
-docker build -t exposure-stage-1 .
-docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-1
+docker build -t exposure-stage-3 .
+docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-3
 ```
 
 `GET http://localhost:8080/health` answers `200` once it is ready. `PORT` chooses the port

@@ -85,6 +85,8 @@
              letter-spacing: .05em; font-weight: 700; }
   .cell .v { display: block; font-weight: 600; overflow-wrap: anywhere; }
   .ids { font-weight: 700; }
+  .via { display: block; font-size: .8rem; font-weight: 500; color: var(--muted);
+         overflow-wrap: anywhere; }
   .badge { display: inline-block; padding: 2px 11px; border-radius: 999px; font-size: .86rem;
            font-weight: 700; }
   .badge.state-open { background: var(--open-bg); color: var(--open); }
@@ -261,7 +263,14 @@
     who.appendChild(k);
     who.appendChild(v);
     node.appendChild(who);
-    node.appendChild(cell(id + "-package", "Package", e.ecosystem + " " + e.package));
+    var pkg = cell(id + "-package", "Package", e.ecosystem + " " + e.package);
+    if (e.via && e.via.length) {
+      var via = document.createElement("span");
+      via.className = "via";
+      via.textContent = "via " + e.via.join(", ");
+      pkg.appendChild(via);
+    }
+    node.appendChild(pkg);
     node.appendChild(cell(id + "-version", "Version", e.version));
     node.appendChild(cell(id + "-due", "Fix by day", String(e.fix_by)));
     var st = cell(id + "-state", "State", state);

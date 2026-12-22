@@ -92,15 +92,39 @@ def _criticality(value) -> int:
 
 # ---- request bodies -----------------------------------------------------------------------
 
+MAX_REQUIRES = 10
+
+
+def _requires(ecosystem: str, package: str, listed) -> list:
+    if not isinstance(listed, list) or len(listed) > MAX_REQUIRES:
+        fail(f"requires holds 0 to {MAX_REQUIRES} requirements")
+    seen, kept = set(), []
+    for one in listed:
+        _object(one, ("package", "range"), what="a requirement")
+        name = _package(one["package"])
+        if name == package:
+            fail("a release cannot require its own package")
+        if name in seen:
+            fail(f"{name} is required twice")
+        seen.add(name)
+        kept.append({"package": name, "range": _range(ecosystem, one["range"])})
+    return kept
+
+
 def release(body) -> dict:
+    _object(body, ("package", "version", "day"), ("ecosystem", "requires"))
+    ecosystem = _ecosystem(body)
+    package = _package(body["package"])
+    return {"ecosystem": ecosystem, "package": package,
+            "version": _version(ecosystem, body["version"]), "day": _day(body),
+            "requires": _requires(ecosystem, package, body.get("requires", []))}
+
+
+def yank(body) -> dict:
     _object(body, ("package", "version", "day"), ("ecosystem",))
     ecosystem = _ecosystem(body)
     return {"ecosystem": ecosystem, "package": _package(body["package"]),
             "version": _version(ecosystem, body["version"]), "day": _day(body)}
-
-
-def yank(body) -> dict:
-    return release(body)
 
 
 def freeze(body) -> dict:
@@ -246,7 +270,17 @@ def reset(body) -> dict:
 
 # ---- query of GET /exposures --------------------------------------------------------------
 
-def exposure_query(query: dict[str, str]) -> dict:
+def as_of_query(query: dict[str, str], floor: int, today: int):
+    """The `as_of` of a read: a decimal day from `floor` to `today`, or None when absent."""
+    if "as_of" not in query:
+        return None
+    text = query["as_of"]
+    if not re.fullmatch(r"0|[1-9][0-9]{0,17}", text) or not floor <= int(text) <= today:
+        fail(f"as_of is a day from {floor} to {today}")
+    return int(text)
+
+
+def exposure_query(query: dict[str, str], floor: int = 0, today: int = 0) -> dict:
     """`limit`, `after` and `ecosystem` of a listing; `deployment_id` is checked by the caller
     against the fleet. Returns {"limit", "after": (deployment_id, advisory_id) | None,
     "ecosystem": str | None}."""
@@ -267,4 +301,5 @@ def exposure_query(query: dict[str, str]) -> dict:
         if len(parts) != 2 or not is_id(parts[0]) or not is_id(parts[1]):
             fail("after is <deployment_id>/<advisory_id>")
         after = (parts[0], parts[1])
-    return {"limit": limit, "after": after, "ecosystem": ecosystem}
+    return {"limit": limit, "after": after, "ecosystem": ecosystem,
+            "as_of": as_of_query(query, floor, today)}
