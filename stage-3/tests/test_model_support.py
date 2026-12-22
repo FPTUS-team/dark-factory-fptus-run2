@@ -118,7 +118,7 @@ def closing_set(fleet, deps, row, slots, upgrades, done):
     return None
 
 
-def violations(fleet, day, slots, upgrades):
+def violations(fleet, day, slots, upgrades, stop_after=None):
     """Rules 3 and 4 of the stage-3 spec, checked against the fleet's current state."""
     bad = []
     deps = {d["deployment_id"]: d for d in fleet.planning_deployments()}
@@ -160,5 +160,8 @@ def violations(fleet, day, slots, upgrades):
             found = closing_set(fleet, deps, row, slots, upgrades, seen)
             if found:
                 bad.append(f"slot left with a closing set {row['deployment_id']} "
+                           f"{row['advisory_id']} "
                            f"{[(u['package'], u['version']) for u in found]}")
+                if stop_after is not None and len(bad) >= stop_after:
+                    break
     return bad
