@@ -50,6 +50,10 @@ def weight(criticality: int, severity: int, exploited, fix_by: int, day: int) ->
     return w
 
 
+def _adv_of(interval):
+    return interval[3]
+
+
 def _bad(message: str = "invalid") -> ApiError:
     return ApiError(422, "validation_failed", message)
 
@@ -684,19 +688,33 @@ class Fleet:
         rows, _ = self._open_at(day, cutoff)
         count = overdue = exploited_open = risk = 0
         criticality: dict[str, int] = {}
+        per_advisory: dict[str, tuple] = {}        # advisory -> (severity, fix-by days, flagged)
+        accepting = self._accepts
         for iv in rows:
             dep_id, adv_id = iv[2], iv[3]
             crit = criticality.get(dep_id)
             if crit is None:
                 crit = criticality[dep_id] = _value_at(self._crit[dep_id], day)
-            severity = self._severity_on(adv_id, day)
-            fix_by = iv[0] + fix_by_offset(severity)
-            exploited = self._exploited_on(adv_id, day, cutoff)
+            facts = per_advisory.get(adv_id)
+            if facts is None:
+                severity = self._severity_on(adv_id, day)
+                facts = per_advisory[adv_id] = (
+                    severity, fix_by_offset(severity), self._exploited_on(adv_id, day, cutoff))
+            severity, offset, exploited = facts
+            fix_by = iv[0] + offset
             count += 1
             exploited_open += exploited
-            if self._accepted_until(dep_id, adv_id, day) is None:
-                overdue += day > fix_by
-                risk += weight(crit, severity, exploited, fix_by, day)
+            if (dep_id, adv_id) in accepting and \
+                    self._accepted_until(dep_id, adv_id, day) is not None:
+                continue
+            late = day > fix_by
+            overdue += late
+            w = crit * severity
+            if exploited:
+                w *= 10
+            if late:
+                w *= 5
+            risk += w
         out = {"day": day, "open_exposures": count, "overdue": overdue,
                "exploited_open": exploited_open, "risk": risk}
         if day < self.day:
@@ -750,13 +768,16 @@ class Fleet:
         if cached is not None:
             return cached
         rows = []
-        for dep_id in self._sorted_deployments:
+        for dep_id in self._sorted_deployments:         # one deployment at a time: short sorts
+            chunk = []
             for iv in self._ivls_at(dep_id, cutoff):
                 if iv[0] > day:
                     break
                 if iv[1] is None or iv[1] > day:
-                    rows.append(iv)
-        rows.sort(key=lambda iv: (iv[2], iv[3]))
+                    chunk.append(iv)
+            if len(chunk) > 1:
+                chunk.sort(key=_adv_of)
+            rows += chunk
         found = (rows, [(iv[2], iv[3]) for iv in rows])
         if day < self.day:
             if len(self._hist) >= CACHED_DAYS:
