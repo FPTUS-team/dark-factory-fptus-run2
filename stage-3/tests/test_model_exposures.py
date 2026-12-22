@@ -14,7 +14,8 @@ def test_scan_opens_and_matches_shipped_example():
     f.publish(adv(day=0))
     f.scan("d1", 0, scan_body(libz="1.0.0"))
     assert rows(f) == [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
-                        "package": "libz", "version": "1.0.0", "opened_day": 0, "fix_by": 30,
+                        "package": "libz", "version": "1.0.0", "via": ["libz"],
+                        "opened_day": 0, "fix_by": 30,
                         "exploited": False, "overdue": False}]
 
 

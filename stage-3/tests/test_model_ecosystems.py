@@ -47,7 +47,7 @@ def test_the_same_version_written_another_way_is_already_released():
 def test_records_keep_the_version_as_written():
     f = fleet_with(("heron", "libz", "2.0"))
     assert f.release("heron", "libz", "2.1", 1) == {"release": {
-        "ecosystem": "heron", "package": "libz", "version": "2.1", "day": 1}}
+        "ecosystem": "heron", "package": "libz", "version": "2.1", "day": 1, "requires": []}}
     got = f.scan("d1", 2, scan_of(("heron", "libz", "2.0.0")))["deployment"]
     assert got["packages"] == [{"ecosystem": "heron", "package": "libz", "version": "2.0.0"}]
     f.publish(adv(ecosystem="heron", ranges=[{"introduced": "2", "fixed": "2.1.0"}], day=2))

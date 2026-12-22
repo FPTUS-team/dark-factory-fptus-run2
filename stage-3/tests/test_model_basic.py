@@ -35,7 +35,8 @@ def test_release_orders_versions_numerically_and_rejects_repeats():
     for v in ("1.10.0", "1.2.0", "1.9.0", "0.0.1"):
         assert f.release("plain", "libz", v, 2) == {"release": {"ecosystem": "plain",
                                                           "package": "libz",
-                                                          "version": v, "day": 2}}
+                                                          "version": v, "day": 2,
+                                                              "requires": []}}
     assert f.released("plain", "libz") == ["0.0.1", "1.2.0", "1.9.0", "1.10.0"]
     assert f.released("plain", "other") == []
     e = err(f.release, "plain", "libz", "1.2.0", 5)

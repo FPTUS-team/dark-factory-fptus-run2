@@ -30,7 +30,7 @@ def pairs(deployment):
 def test_a_release_without_an_ecosystem_is_plain_and_says_so(api):
     r = expect(api.release("libz", "1.0.0", 0), 201)
     assert r.body == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0",
-                                  "day": 0}}
+                                  "day": 0, "requires": []}}
     r = expect(api.release("libz", "1.0.1", 0, ecosystem="plain"), 201)
     assert r.body["release"]["ecosystem"] == "plain"
     a = expect(api.advisory("A1"), 201).body["advisory"]
@@ -47,7 +47,8 @@ def test_every_record_carries_its_ecosystem(api, eco):
     v1, v2 = {"plain": ("1.0.0", "1.1.0"), "wren": ("1.0.0", "1.1.0"), "heron": ("1.0", "1.1"),
               "crane": ("1.0", "1.1")}[eco]
     r = expect(api.release("libz", v1, 0, ecosystem=eco), 201)
-    assert r.body == {"release": {"ecosystem": eco, "package": "libz", "version": v1, "day": 0}}
+    assert r.body == {"release": {"ecosystem": eco, "package": "libz", "version": v1, "day": 0,
+                                  "requires": []}}
     api.release("libz", v2, 0, ecosystem=eco)
     a = expect(api.advisory("A1", ecosystem=eco, ranges=[{"introduced": None, "fixed": v2}]),
                201).body["advisory"]
@@ -695,10 +696,12 @@ STAGE_1 = STAGE.parent / "stage-1"
 
 
 def strip_plain(value):
-    """Stage 1 had no ecosystem; stage 2 says "plain" where stage 1 said nothing."""
+    """Stage 1 had no ecosystem; later stages say "plain" where stage 1 said nothing, show
+    `requires` on a release and `via` on an exposure."""
     if isinstance(value, dict):
         return {k: strip_plain(v) for k, v in value.items()
-                if not (k == "ecosystem" and v == "plain")}
+                if not (k == "ecosystem" and v == "plain") and k != "via"
+                and not (k == "requires" and v == [])}
     if isinstance(value, list):
         return [strip_plain(v) for v in value]
     return value

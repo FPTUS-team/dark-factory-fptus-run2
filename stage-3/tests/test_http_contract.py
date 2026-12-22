@@ -176,10 +176,12 @@ class Api:
         assert r.status == 204, r
         return r
 
-    def release(self, package, version, day=0, ecosystem=None, **kw):
+    def release(self, package, version, day=0, ecosystem=None, requires=None, **kw):
         body = {"package": package, "version": version, "day": day}
         if ecosystem is not None:
             body["ecosystem"] = ecosystem
+        if requires is not None:
+            body["requires"] = requires
         return self.post(kw.pop("token", FEED), "/releases", body, **kw)
 
     def advisory(self, advisory_id="A1", package="libz", ranges=None, severity=75,
@@ -227,8 +229,8 @@ class Api:
         assert r.status == 200, r
         return r.body["exposures"]
 
-    def summary(self):
-        r = self.get(OPS, "/summary")
+    def summary(self, **params):
+        r = self.get(OPS, "/summary", params=params or None)
         assert r.status == 200, r
         return r.body
 
@@ -687,7 +689,7 @@ def test_valid_package_names(api, package):
 def test_valid_versions(api, version):
     r = expect(api.release("libz", version), 201)
     assert r.body == {"release": {"ecosystem": "plain", "package": "libz", "version": version,
-                                  "day": 0}}
+                                  "day": 0, "requires": []}}
 
 
 @pytest.mark.parametrize("advisory_id", ["A", "a" * 64, "A.1:x_y-z", "1", "-", "."])
@@ -932,7 +934,7 @@ def test_keys_up_to_200_characters_work_everywhere(api):
 def test_release_and_advisory_bodies(api):
     r = expect(api.release("libz", "1.2.0", 0), 201)
     assert r.body == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0",
-                                  "day": 0}}
+                                  "day": 0, "requires": []}}
     expect(api.release("libz", "1.2.0", 4), 409, "already_released")
     a = expect(api.advisory(day=3), 201)
     assert a.body == {"advisory": {
@@ -1009,7 +1011,7 @@ def test_the_shipped_example(api):
     listed = expect(api.get(OPS, "/exposures"), 200).body
     assert listed == {"exposures": [{
         "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
-        "version": "1.0.0",
+        "version": "1.0.0", "via": ["libz"],
         "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False}],
         "has_more": False}
 
@@ -1124,8 +1126,8 @@ def test_exposure_rows_carry_exactly_the_documented_fields(api):
     api.advisory()
     api.scan("d1", 0, {"libz": "1.0.0"})
     (e,) = api.exposures()
-    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day",
-                      "fix_by", "exploited", "overdue"}
+    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via",
+                      "opened_day", "fix_by", "exploited", "overdue"}
 
 
 # -------------------------------------------------------------------------- summary (§11)
@@ -1317,8 +1319,15 @@ def build_history(api):
         api.release(pkg, v, 5, ecosystem=eco)
     api.advisory("A3", package="libh", ecosystem="heron", severity=92, day=5,
                  ranges=[{"introduced": None, "fixed": "2.1"}])
+    api.release("wapi", "1.0.0", 5, ecosystem="wren", requires=[
+        {"package": "libw", "range": {"introduced": "1.0.0-rc.1", "fixed": None}}])
+    api.release("wapi", "2.0.0", 5, ecosystem="wren")
+    api.advisory("A4", package="libw", ecosystem="wren", severity=50, day=5,
+                 ranges=[{"introduced": None, "fixed": None}])
     api.scan("d1", 5, {"libz": "1.0.0", "libq": "2.0.0", "heron/libh": "2.0.0",
-                       "crane/libc": "0:1.0-01", "wren/libw": "1.0.0-rc.1+x"})
+                       "crane/libc": "0:1.0-01", "wren/libw": "1.0.0-rc.1+x",
+                       "wren/wapi": "1.0.0"})
+    api.scan("d3", 6, {"wren/libw": "1.0.0-rc.1", "wren/wapi": "2.0.0"})
     api.yank("libh", "2.1.0", 5, ecosystem="heron", key="yank-key")
     api.freeze("d2", 20, 25, 5, token=T2, key="freeze-key")
     api.post(OPS, "/tokens", {"role": "feed", "token": "feed-2", "day": 6}, key="tok-key")
@@ -1335,9 +1344,18 @@ def observe(api, feed="feed-2", team="t1-2"):
            "deployments": [api.get(OPS, f"/deployments/{d}").body for d in ("d1", "d2", "d3")],
            "heron": api.exposures(ecosystem="heron"),
            "advisory_3": api.get(OPS, "/advisories/A3").body,
+           "advisory_4": api.get(OPS, "/advisories/A4").body,
            "t1": api.get(team, "/deployments/d1").status,
            "old_t1": api.get(T1, "/deployments/d1").status,
            "old_feed": api.release("libz", "9.0.0", 99, token=FEED).status}
+    today = out["summary"]["day"]
+    out["past"] = {d: {"summary": api.summary(as_of=d), "exposures": api.exposures(as_of=d),
+                       "deployments": [api.get(OPS, f"/deployments/{x}",
+                                               params={"as_of": d}).body
+                                       for x in ("d1", "d2", "d3")]}
+                   for d in range(today + 1)}
+    out["past_refused"] = [api.get(OPS, "/summary", params={"as_of": today + 1}).same(),
+                           api.get(OPS, "/exposures", params={"as_of": -1}).same()]
     out["replay_exploited"] = api.post(FEED, "/advisories/A1/exploited", {"day": 5},
                                        key="exp-key").same()
     out["replay_token"] = api.post(OPS, "/tokens", {"role": "feed", "token": "feed-2", "day": 6},
@@ -1399,6 +1417,9 @@ def test_an_imported_service_behaves_like_the_exporting_one(api, server_b):
         ("GET", "/summary", OPS, None, None),
         ("GET", "/exposures", OPS, None, None),
         ("GET", "/exposures", "t1-2", None, None),
+        ("GET", "/exposures?as_of=6", OPS, None, None),
+        ("GET", "/summary?as_of=9", OPS, None, None),
+        ("GET", "/deployments/d1?as_of=5", OPS, None, None),
         ("POST", "/releases", "feed-2", {"package": "libz", "version": "1.3.0", "day": 8}, "n1"),
         ("POST", "/plans", OPS, {"day": 7, "slots": 3}, "plan-key"),
         ("POST", "/plans", OPS, {"day": 16, "slots": 100}, "n9"),
