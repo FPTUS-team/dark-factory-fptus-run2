@@ -13,8 +13,8 @@ def test_scan_opens_and_matches_shipped_example():
     f = libz_fleet()
     f.publish(adv(day=0))
     f.scan("d1", 0, scan_body(libz="1.0.0"))
-    assert rows(f) == [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz",
-                        "version": "1.0.0", "opened_day": 0, "fix_by": 30,
+    assert rows(f) == [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
+                        "package": "libz", "version": "1.0.0", "opened_day": 0, "fix_by": 30,
                         "exploited": False, "overdue": False}]
 
 
@@ -81,9 +81,9 @@ def test_overdue_follows_the_highest_day():
     f = libz_fleet()
     f.publish(adv(day=0))
     f.scan("d1", 0, scan_body(libz="1.0.0"))
-    f.release("libq", "1.0.0", 30)
+    f.release("plain", "libq", "1.0.0", 30)
     assert rows(f)[0]["overdue"] is False and f.summary()["overdue"] == 0
-    f.release("libq", "1.1.0", 31)
+    f.release("plain", "libq", "1.1.0", 31)
     assert rows(f)[0]["overdue"] is True and f.summary()["overdue"] == 1
 
 
@@ -96,14 +96,14 @@ def test_exploited_flag_and_summary():
     s = f.summary()
     assert (s["day"], s["exploited_open"], s["risk"]) == (1, 1, 3 * 75 * 10)
     assert rows(f)[0]["exploited"] is True
-    f.release("libq", "1.0.0", 31)
+    f.release("plain", "libq", "1.0.0", 31)
     s = f.summary()
     assert s["overdue"] == 1 and s["risk"] == 3 * 75 * 10 * 5
 
 
 def test_summary_uses_each_deployments_criticality_and_advisory():
     f = libz_fleet()
-    f.release("libq", "2.0.0", 0)
+    f.release("plain", "libq", "2.0.0", 0)
     f.publish(adv("A1", severity=75))
     f.publish(adv("A2", package="libq", ranges=[{"introduced": None, "fixed": None}],
                   severity=95))
@@ -162,12 +162,12 @@ def test_open_exposures_planner_view_matches_listing():
     got = f.planning_deployments()
     assert [d["deployment_id"] for d in got] == ["d1", "d2", "d3"]
     assert got[0] == {"deployment_id": "d1", "team_id": "t1", "criticality": 3,
-                      "windows": [0], "packages": {"libz": "1.1.0"}}
+                      "windows": [0], "packages": {("plain", "libz"): "1.1.0"}}
 
 
 def test_multiple_ranges():
     f = libz_fleet()
-    f.release("libz", "2.1.0", 0)
+    f.release("plain", "libz", "2.1.0", 0)
     f.publish(adv(ranges=[{"introduced": "1.0.0", "fixed": "1.1.0"},
                           {"introduced": "2.0.0", "fixed": None}]))
     f.scan("d1", 0, scan_body(libz="1.1.0"))

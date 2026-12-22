@@ -9,7 +9,7 @@ from test_model_support import adv, libz_fleet, reset_body, scan_body
 
 def busy():
     f = libz_fleet()
-    f.release("libq", "2.0.0", 1)
+    f.release("plain", "libq", "2.0.0", 1)
     f.publish(adv(day=1))
     f.publish(adv("A2", package="libq", ranges=[{"introduced": None, "fixed": None}],
                   severity=95, day=2))
@@ -39,7 +39,7 @@ def test_snapshot_roundtrip_is_json_and_exact():
     with pytest.raises(ApiError) as e:
         g.plan(7, 1, [])
     assert e.value.code == "already_planned"
-    assert g.released("libz") == ["1.0.0", "1.1.0", "1.2.0"]
+    assert g.released("plain", "libz") == ["1.0.0", "1.1.0", "1.2.0"]
     assert g.planning_deployments() == f.planning_deployments()
 
 
@@ -67,7 +67,7 @@ def test_fresh_fleet_roundtrips():
     lambda s: s["open"].pop(),                       # open exposures disagree with scans
     lambda s: s["open"].append({"deployment_id": "d3", "advisory_id": "A1",
                                 "opened_day": 0, "fix_by": 1}),
-    lambda s: s["deployments"][0]["packages"].update(libz="9.9.9"),
+    lambda s: s["deployments"][0]["packages"][0].update(version="9.9.9"),
     lambda s: s["advisories"].append(dict(s["advisories"][0])),
     lambda s: s["releases"].append(dict(s["releases"][0])),
     lambda s: s.update(reset="x"),

@@ -33,23 +33,25 @@ def test_reset_state():
 def test_release_orders_versions_numerically_and_rejects_repeats():
     f = Fleet(reset_body())
     for v in ("1.10.0", "1.2.0", "1.9.0", "0.0.1"):
-        assert f.release("libz", v, 2) == {"release": {"package": "libz", "version": v, "day": 2}}
-    assert f.released("libz") == ["0.0.1", "1.2.0", "1.9.0", "1.10.0"]
-    assert f.released("other") == []
-    e = err(f.release, "libz", "1.2.0", 5)
+        assert f.release("plain", "libz", v, 2) == {"release": {"ecosystem": "plain",
+                                                          "package": "libz",
+                                                          "version": v, "day": 2}}
+    assert f.released("plain", "libz") == ["0.0.1", "1.2.0", "1.9.0", "1.10.0"]
+    assert f.released("plain", "other") == []
+    e = err(f.release, "plain", "libz", "1.2.0", 5)
     assert (e.status, e.code) == (409, "already_released")
     assert f.day == 2                      # a refusal changes nothing
-    f.release("libq", "1.2.0", 3)          # same version, other package
+    f.release("plain", "libq", "1.2.0", 3)          # same version, other package
     assert f.day == 3
 
 
 def test_day_rises_only_with_success():
     f = libz_fleet()
-    err(f.release, "libz", "1.0.0", 40)
+    err(f.release, "plain", "libz", "1.0.0", 40)
     assert f.day == 0
-    f.release("libz", "3.0.0", 6)
+    f.release("plain", "libz", "3.0.0", 6)
     assert f.day == 6
-    f.release("libz", "3.1.0", 6)
+    f.release("plain", "libz", "3.1.0", 6)
     assert f.day == 6
 
 
@@ -57,7 +59,7 @@ def test_advisory_publish_and_exploit():
     f = libz_fleet()
     got = f.publish(adv(day=3))
     assert got == {"advisory": {
-        "advisory_id": "A1", "package": "libz",
+        "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
         "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75,
         "likelihood": 100, "published_day": 3, "exploited_day": None}}
     assert f.day == 3 and f.advisory_exists("A1") and not f.advisory_exists("A2")
@@ -76,15 +78,15 @@ def test_advisory_publish_and_exploit():
 def test_advisory_may_precede_its_package():
     f = Fleet(reset_body())
     f.publish(adv(package="ghost"))
-    assert f.advisories_of("ghost")[0]["advisory_id"] == "A1"
-    assert f.advisories_of("libz") == []
+    assert f.advisories_of("plain", "ghost")[0]["advisory_id"] == "A1"
+    assert f.advisories_of("plain", "libz") == []
 
 
 def test_returned_dicts_are_copies():
     f = libz_fleet()
     f.publish(adv())
     f.advisory("A1")["advisory"]["ranges"].clear()
-    f.advisories_of("libz")[0]["severity"] = 0
+    f.advisories_of("plain", "libz")[0]["severity"] = 0
     f.advisory_record("A1")["ranges"].clear()
     f.deployment("d1")["deployment"]["windows"].append(9)
     assert f.advisory("A1")["advisory"]["severity"] == 75
@@ -94,13 +96,13 @@ def test_returned_dicts_are_copies():
 
 def test_scan_replaces_what_runs():
     f = libz_fleet()
-    f.release("libq", "2.0.0", 0)
+    f.release("plain", "libq", "2.0.0", 0)
     got = f.scan("d1", 4, scan_body(libz="1.0.0", libq="2.0.0"))["deployment"]
-    assert got["packages"] == [{"package": "libq", "version": "2.0.0"},
-                               {"package": "libz", "version": "1.0.0"}]
+    assert got["packages"] == [{"ecosystem": "plain", "package": "libq", "version": "2.0.0"},
+                               {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
     assert got["last_scan_day"] == 4 and f.day == 4
     got = f.scan("d1", 5, scan_body(libz="1.1.0"))["deployment"]
-    assert got["packages"] == [{"package": "libz", "version": "1.1.0"}]
+    assert got["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.1.0"}]
     got = f.scan("d1", 6, [])["deployment"]
     assert got["packages"] == [] and got["last_scan_day"] == 6
     assert f.planning_deployments()[0]["packages"] == {}

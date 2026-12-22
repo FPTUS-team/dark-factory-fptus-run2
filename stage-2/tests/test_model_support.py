@@ -1,4 +1,5 @@
 """Builders and checkers shared by the model tests (no tests of its own)."""
+from app import versions
 from app.model import Fleet
 
 
@@ -13,57 +14,87 @@ def reset_body(deployments=3, teams=2):
         "feed_token": "feed", "scanner_token": "scanner", "ops_token": "ops"}
 
 
-def adv(advisory_id="A1", package="libz", ranges=None, severity=75, likelihood=100, day=0):
-    return {"advisory_id": advisory_id, "package": package,
+def adv(advisory_id="A1", package="libz", ranges=None, severity=75, likelihood=100, day=0,
+        ecosystem="plain"):
+    return {"advisory_id": advisory_id, "ecosystem": ecosystem, "package": package,
             "ranges": ranges or [{"introduced": "1.0.0", "fixed": "1.2.0"}],
             "severity": severity, "likelihood": likelihood, "day": day}
 
 
 def scan_body(**pkgs):
-    return [{"package": p, "version": v} for p, v in pkgs.items()]
+    """Plain packages: scan_body(libz="1.0.0")."""
+    return [{"ecosystem": "plain", "package": p, "version": v} for p, v in pkgs.items()]
+
+
+def scan_of(*triples):
+    """Packages of any ecosystem: scan_of(("wren", "libz", "1.0.0"), ...)."""
+    return [{"ecosystem": e, "package": p, "version": v} for e, p, v in triples]
 
 
 def libz_fleet(**kw):
-    """libz 1.0.0, 1.1.0 and 1.2.0 released on day 0."""
+    """plain libz 1.0.0, 1.1.0 and 1.2.0 released on day 0."""
     f = Fleet(reset_body(**kw))
     for v in ("1.0.0", "1.1.0", "1.2.0"):
-        f.release("libz", v, 0)
+        f.release("plain", "libz", v, 0)
     return f
 
 
+def slots_used(upgrades):
+    """A plain upgrade takes a slot of its own; upgrades of one other package to one version
+    share a slot."""
+    shared, plain = set(), 0
+    for u in upgrades:
+        if u.get("ecosystem", "plain") == "plain":
+            plain += 1
+        else:
+            shared.add((u["ecosystem"], u["package"], versions.key(u["ecosystem"], u["version"])))
+    return plain + len(shared)
+
+
 def violations(fleet, day, slots, upgrades):
-    """Rules 3 and 4 of spec section 1, checked against the fleet's current state."""
-    from app import versions
+    """Rules 3 and 4 of the stage-2 spec, checked against the fleet's current state."""
     bad = []
     deps = {d["deployment_id"]: d for d in fleet.planning_deployments()}
     seen = set()
-    if len(upgrades) > slots:
-        bad.append("too many upgrades")
+    if slots_used(upgrades) > slots:
+        bad.append("too many slots")
     for u in upgrades:
+        eco = u.get("ecosystem", "plain")
         d = deps.get(u["deployment_id"])
         if d is None:
             bad.append(f"unknown deployment {u}")
             continue
-        if (u["deployment_id"], u["package"]) in seen:
+        pkg = (eco, u["package"])
+        if (u["deployment_id"], pkg) in seen:
             bad.append(f"repeated {u}")
-        seen.add((u["deployment_id"], u["package"]))
+        seen.add((u["deployment_id"], pkg))
         if day % 7 not in d["windows"]:
             bad.append(f"outside window {u}")
-        running = d["packages"].get(u["package"])
+        if fleet.frozen(u["deployment_id"], day):
+            bad.append(f"frozen {u}")
+        running = d["packages"].get(pkg)
         if running is None:
             bad.append(f"not running {u}")
-        elif u["version"] not in fleet.released(u["package"]):
-            bad.append(f"not released {u}")
-        elif versions.key(u["version"]) <= versions.key(running):
+        elif u["version"] not in fleet.installable(*pkg):
+            bad.append(f"not released, or yanked {u}")
+        elif versions.key(eco, u["version"]) <= versions.key(eco, running):
             bad.append(f"not newer {u}")
-    if len(upgrades) < slots:
+    used = slots_used(upgrades)
+    if used < slots:
+        have = {(u.get("ecosystem", "plain"), u["package"],
+                 versions.key(u.get("ecosystem", "plain"), u["version"])) for u in upgrades}
         for row in fleet.open_exposures():
             d = deps[row["deployment_id"]]
-            if day % 7 not in d["windows"] or (row["deployment_id"], row["package"]) in seen:
+            eco, package = row["ecosystem"], row["package"]
+            if day % 7 not in d["windows"] or fleet.frozen(row["deployment_id"], day) or \
+                    (row["deployment_id"], (eco, package)) in seen:
                 continue
             ranges = fleet.advisory_record(row["advisory_id"])["ranges"]
-            for v in fleet.released(row["package"]):
-                if versions.key(v) > versions.key(row["version"]) and \
-                        not versions.inside(v, ranges):
-                    bad.append(f"slot left with a closing upgrade {row['deployment_id']} {v}")
+            for v in fleet.installable(eco, package):
+                if versions.key(eco, v) > versions.key(eco, row["version"]) and \
+                        not versions.inside(eco, v, ranges):
+                    cost = 0 if eco != "plain" and (eco, package, versions.key(eco, v)) in have \
+                        else 1
+                    if cost <= slots - used:
+                        bad.append(f"slot left with a closing upgrade {row['deployment_id']} {v}")
     return bad

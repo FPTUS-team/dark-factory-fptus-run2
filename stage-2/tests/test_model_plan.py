@@ -9,10 +9,12 @@ from test_model_support import adv, libz_fleet, scan_body, violations
 
 def test_plan_stores_what_it_is_given_and_is_once_per_day():
     f = libz_fleet()
-    ups = [{"deployment_id": "d1", "package": "libz", "version": "1.2.0", "x": 1}]
+    ups = [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0",
+            "x": 1}]
     got = f.plan(7, 12, ups)
     assert got == {"plan": {"day": 7, "slots": 12, "upgrades": [
-        {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]}}
+        {"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
+         "version": "1.2.0"}]}}
     assert f.day == 7
     with pytest.raises(ApiError) as e:
         f.plan(7, 3, [])
@@ -36,7 +38,8 @@ def test_plan_calls_the_planner_with_the_plan_day_set(monkeypatch):
     monkeypatch.setitem(sys.modules, "app.planner", mod)
     got = f.plan(35, 4)["plan"]
     assert seen == {"day": 35, "slots": 4, "fleet_day": 35, "overdue": True}
-    assert got["upgrades"] == [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]
+    assert got["upgrades"] == [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
+                                "version": "1.2.0"}]
 
 
 def test_a_failing_planner_changes_nothing(monkeypatch):
@@ -61,7 +64,7 @@ def test_plan_does_not_change_what_runs():
     f.scan("d1", 0, scan_body(libz="1.0.0"))
     f.plan(0, 1, [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
     assert f.deployment("d1")["deployment"]["packages"] == [
-        {"package": "libz", "version": "1.0.0"}]
+        {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
     assert len(f.open_exposures()) == 1
 
 
