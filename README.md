@@ -100,7 +100,7 @@ and at desktop width (screenshots in `stage-2/docs/dashboard/`). `/_test/import`
 stage-1 exports. Accepted by the verifier at `3dc3cd1`. Tests: `stage-2/tests`. Harness:
 `--stage 2` claims stage 2. (`stage-2/RUN.md` still says "stage 1": it is frozen.)
 
-## Stage 3: requirements and history (`stage-3/`, in progress)
+## Stage 3: requirements and history (`stage-3/`, closed)
 
 A release may carry `requires` (up to ten other packages of the same ecosystem, each with a
 version range). Exposures name the top-level packages that bring a vulnerable package in
@@ -109,8 +109,6 @@ set, and still closes what it can. `GET /exposures`, `GET /summary` and `GET /de
 take `as_of=<day>` to read the state as it stood on an earlier day (422 below the history floor or
 beyond the latest day). `/_test/import` takes stage-1, stage-2 and stage-3 exports; an older
 export sets the history floor to its last day. The dashboard shows `via` beside a package
-(`stage-3/docs/dashboard/`). Server, validation, journal and import are accepted by the verifier
-at `c26984e`; the planner (`app/planner.py`) and the full-volume speed of `POST /plans` are still
-being worked on. `stage-3/tools/` has `stress.py` (full-volume load test over HTTP),
+(`stage-3/docs/dashboard/`). Closed and frozen at `3d1529f` (verifier: whole suite passed, harness isolated claims stage 3, stress run without a failure, quarters 1 to 3 over HTTP). `stage-3/tools/` has `stress.py` (full-volume load test over HTTP),
 `measure.py` (quarter loss) and `profile_plans.py` (profile of `POST /plans` on the stress world).
 Harness: `--stage 3` claims stage 3 (the stage 4 suite fails, as expected).
