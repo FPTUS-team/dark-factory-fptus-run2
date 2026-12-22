@@ -697,11 +697,13 @@ STAGE_1 = STAGE.parent / "stage-1"
 
 def strip_plain(value):
     """Stage 1 had no ecosystem; later stages say "plain" where stage 1 said nothing, show
-    `requires` on a release and `via` on an exposure."""
+    `requires` on a release and `via` on an exposure; stage 4 adds `amended_day` and
+    `withdrawn_day` to an advisory and `accepted_until` to an exposure (null until used)."""
     if isinstance(value, dict):
         return {k: strip_plain(v) for k, v in value.items()
                 if not (k == "ecosystem" and v == "plain") and k != "via"
-                and not (k == "requires" and v == [])}
+                and not (k == "requires" and v == [])
+                and not (k in ("amended_day", "withdrawn_day", "accepted_until") and v is None)}
     if isinstance(value, list):
         return [strip_plain(v) for v in value]
     return value

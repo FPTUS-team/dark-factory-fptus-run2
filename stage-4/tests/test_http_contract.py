@@ -737,28 +737,28 @@ def test_exposure_query_parameters(api):
 
 # ------------------------------------------------------------------- the check order (§4)
 def test_stale_time_basics(api):
-    expect(api.release("libz", "1.0.0", 10), 201)
-    expect(api.release("libz", "1.1.0", 9), 409, "stale_time")
-    assert api.summary()["day"] == 10
-    expect(api.release("libz", "1.1.0", 10), 201)                 # equal is not stale
-    expect(api.advisory(day=9), 409, "stale_time")
-    expect(api.post(FEED, "/advisories/A1/exploited", {"day": 9}), 404)   # unknown id first
-    expect(api.scan("d1", 9), 409, "stale_time")
-    expect(api.change("d1", 9, criticality=2), 409, "stale_time")
-    expect(api.plan(9, 1), 409, "stale_time")
-    expect(api.post(OPS, "/tokens", {"role": "feed", "token": "zz2", "day": 9}), 409, "stale_time")
+    expect(api.release("libz", "1.0.0", 30), 201)
+    expect(api.release("libz", "1.1.0", 29), 409, "stale_time")
+    assert api.summary()["day"] == 30
+    expect(api.release("libz", "1.1.0", 30), 201)                 # equal is not stale
+    expect(api.advisory(day=29), 409, "stale_time")
+    expect(api.post(FEED, "/advisories/A1/exploited", {"day": 29}), 404)   # unknown id first
+    expect(api.scan("d1", 15), 409, "stale_time")                  # 15 behind is stale (14 is not)
+    expect(api.change("d1", 29, criticality=2), 409, "stale_time")
+    expect(api.plan(29, 1), 409, "stale_time")
+    expect(api.post(OPS, "/tokens", {"role": "feed", "token": "zz2", "day": 29}), 409, "stale_time")
     # nothing of the refused requests happened
     expect(api.get(OPS, "/advisories/A1"), 404)
     d = api.get(OPS, "/deployments/d1").body["deployment"]
     assert d["last_scan_day"] is None and d["criticality"] == 3
-    expect(api.plan(10, 1), 201)
-    expect(api.post(OPS, "/tokens", {"role": "feed", "token": "zz2", "day": 10}), 200)
+    expect(api.plan(30, 1), 201)
+    expect(api.post(OPS, "/tokens", {"role": "feed", "token": "zz2", "day": 30}), 200)
 
 
 def test_stale_time_beats_state_errors(api):
     api.libz()
     api.advisory(day=0)
-    assert api.release("libq", "1.0.0", 10).status == 201
+    assert api.release("libq", "1.0.0", 30).status == 201
     expect(api.release("libz", "1.0.0", 3), 409, "stale_time")             # not already_released
     expect(api.advisory(day=3), 409, "stale_time")                          # not already_exists
     expect(api.scan("d1", 3, {"libz": "9.9.9"}), 409, "stale_time")         # not unknown_release
@@ -767,11 +767,11 @@ def test_stale_time_beats_state_errors(api):
     # an unknown team is a state failure: it comes after stale_time
     expect(api.post(OPS, "/tokens", {"team_id": "nope", "token": "q", "day": 3}), 409,
            "stale_time")
-    expect(api.post(OPS, "/tokens", {"team_id": "nope", "token": "q", "day": 11}), 404)
-    assert api.post(FEED, "/advisories/A1/exploited", {"day": 12}).status == 200
-    expect(api.post(FEED, "/advisories/A1/exploited", {"day": 11}), 409, "stale_time")
-    assert api.plan(12, 1).status == 201
-    expect(api.plan(12, 1), 409, "already_planned")                         # 12 is not stale
+    expect(api.post(OPS, "/tokens", {"team_id": "nope", "token": "q", "day": 31}), 404)
+    assert api.post(FEED, "/advisories/A1/exploited", {"day": 32}).status == 200
+    expect(api.post(FEED, "/advisories/A1/exploited", {"day": 31}), 409, "stale_time")
+    assert api.plan(32, 1).status == 201
+    expect(api.plan(32, 1), 409, "already_planned")                         # 32 is not stale
 
 
 def test_the_highest_day_rises_only_with_success(api):
