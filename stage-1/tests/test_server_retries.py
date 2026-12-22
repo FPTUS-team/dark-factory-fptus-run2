@@ -155,7 +155,7 @@ def test_an_edited_or_forged_document_is_422_and_changes_nothing(tmp_path):
     def remove_a_record(d):
         del d["records"][2]
 
-    bad = [edited(edit_a_record), edited(remove_a_record),
+    bad = [edited(lambda d: d.update(zzz=1)), edited(edit_a_record), edited(remove_a_record),
            edited(lambda d: d.update(checksum="0" * 64)),
            edited(lambda d: d.pop("checksum")), edited(lambda d: d.update(day=0)),
            [], "text", None, 5, {}, {"records": []},

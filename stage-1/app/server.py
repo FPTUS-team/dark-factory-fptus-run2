@@ -344,7 +344,9 @@ class Service:
 
     def _import(self, raw):
         document = self._json(raw)
-        if (not isinstance(document, dict) or document.get("format") != FORMAT
+        if (not isinstance(document, dict)
+                or set(document) != {"format", "version", "day", "records", "checksum"}
+                or document.get("format") != FORMAT
                 or document.get("version") != FORMAT_VERSION
                 or not isinstance(document.get("records"), list)):
             validate.fail("this is not an export of this service")
