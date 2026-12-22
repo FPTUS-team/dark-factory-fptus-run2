@@ -128,3 +128,55 @@ def test_export_is_json_with_every_record(tmp_path):
     assert document["format"] and document["day"] == 0
     assert len(document["records"]) == 6   # reset, 3 releases, 1 advisory, 1 scan
     json.dumps(document)
+
+
+def _signed(document, records):
+    from app.server import checksum, dumps
+    lines = [dumps(r) for r in records]
+    return {**document, "records": records, "checksum": checksum(lines)}
+
+
+def test_an_edited_or_forged_document_is_422_and_changes_nothing(tmp_path):
+    import copy
+    api = seeded(tmp_path)
+    api.post("/advisories/A1/exploited", {"day": 1}, FEED, key="f")
+    before = (api.get("/summary", OPS), api.get("/exposures", OPS))
+    _, document = api.call("GET", "/_test/export")
+    assert len(document["checksum"]) == 64
+
+    def edited(change):
+        doc = copy.deepcopy(document)
+        change(doc)
+        return doc
+
+    def edit_a_record(d):                     # one value changed, checksum left alone
+        d["records"][0]["body"]["deployments"][0]["criticality"] = 4
+
+    def remove_a_record(d):
+        del d["records"][2]
+
+    bad = [edited(edit_a_record), edited(remove_a_record),
+           edited(lambda d: d.update(checksum="0" * 64)),
+           edited(lambda d: d.pop("checksum")), edited(lambda d: d.update(day=0)),
+           [], "text", None, 5, {}, {"records": []},
+           # a consistent checksum over records the service would not have written
+           _signed(document, [{**document["records"][0], "body": {
+               **document["records"][0]["body"], "feed_token": "feed-token-x"}}] +
+               document["records"][1:5] + [{**document["records"][5], "resp": {"x": 1}}]),
+           _signed(document, document["records"][:2] + [
+               {**document["records"][2], "req": {"package": "libz", "version": "1.1.0",
+                                                  "day": -1}}]),
+           _signed(document, [
+               document["records"][0], document["records"][1],
+               {**document["records"][2], "req": {"package": "libz", "version": "1.1.0",
+                                                  "day": 5}},
+               {**document["records"][3], "req": {"package": "libz", "version": "1.2.0",
+                                                  "day": 1}}]),
+           _signed(document, [document["records"][0]] + [
+               {**r, "req": {**r["req"], "criticality": "x"}} for r in document["records"][1:2]])]
+    for doc in bad:
+        assert api.call("POST", "/_test/import", doc)[0] == 422, str(doc)[:120]
+    assert (api.get("/summary", OPS), api.get("/exposures", OPS)) == before
+    api.restart(tmp_path)
+    assert (api.get("/summary", OPS), api.get("/exposures", OPS)) == before
+    assert api.call("POST", "/_test/import", document)[0] == 204

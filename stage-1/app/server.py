@@ -98,6 +98,15 @@ def route(method: str, path: str):
     raise ApiError(404, "not_found", "no such endpoint")
 
 
+def checksum(lines: list[str]) -> str:
+    """sha256 over the format tag and the journal records of an export."""
+    digest = hashlib.sha256(f"{FORMAT}/{FORMAT_VERSION}\n".encode())
+    for line in lines:
+        digest.update(line.encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def _canonical(body) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
@@ -121,8 +130,9 @@ class Service:
 
     # -- replaying ---------------------------------------------------------------------------
 
-    def _replay(self, lines: list[str]):
-        """The fleet and idempotency table a journal's lines describe."""
+    def _replay(self, lines: list[str], strict: bool = False):
+        """The fleet and idempotency table a journal's lines describe. `strict` (an import)
+        also demands that every record is what this service would have written."""
         fleet, idem = None, {}
         for line in lines:
             rec = json.loads(line)
@@ -147,11 +157,18 @@ class Service:
                 if name not in OPS:
                     raise ValueError("a record names no operation")
                 validator, want, call = OPS[name]
-                call(fleet, ids, validator(req), rec.get("upgrades"))
+                args = validator(req)
+                if strict and args["day"] < fleet.day:
+                    raise ValueError("a record's day is stale")
+                result = call(fleet, ids, args, rec.get("upgrades"))
+                if strict and dumps(result) != dumps(resp):
+                    raise ValueError("a record's response is not what its request gives")
                 if status != want:
                     raise ValueError("a record's status does not fit its operation")
                 if name == "plan" and not isinstance(rec.get("upgrades"), list):
                     raise ValueError("a plan record lacks its upgrades")
+            if kind == "idem" and (not isinstance(resp.get("error"), dict) or status < 400):
+                raise ValueError("a refusal record is malformed")
             idem[(tuple(who), key)] = (path, _canonical(req), status, dumps(resp).encode())
         return fleet, idem
 
@@ -303,7 +320,8 @@ class Service:
     def _export(self, raw):
         day = self.fleet.day if self.fleet is not None else 0
         head = dumps({"format": FORMAT, "version": FORMAT_VERSION, "day": day})[:-1]
-        return 200, (head + ',"records":[' + ",".join(self.lines) + "]}").encode()
+        tail = ',"checksum":"' + checksum(self.lines) + '"}'
+        return 200, (head + ',"records":[' + ",".join(self.lines) + "]" + tail).encode()
 
     def _import(self, raw):
         document = self._json(raw)
@@ -312,10 +330,14 @@ class Service:
                 or not isinstance(document.get("records"), list)):
             validate.fail("this is not an export of this service")
         lines = [dumps(rec) for rec in document["records"]]
+        if document.get("checksum") != checksum(lines):
+            validate.fail("the checksum of the records does not match")
         try:
-            fleet, idem = self._replay(lines)
+            fleet, idem = self._replay(lines, strict=True)
         except Exception as exc:  # pylint: disable=broad-except
             validate.fail(f"the document cannot be restored: {type(exc).__name__}")
+        if document.get("day") != (fleet.day if fleet is not None else 0):
+            validate.fail("the day of the document does not match its records")
         self.journal.replace(lines)
         self.fleet, self.idem, self.lines = fleet, idem, lines
         return 204, b""
