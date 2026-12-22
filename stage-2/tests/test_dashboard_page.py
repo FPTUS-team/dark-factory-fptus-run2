@@ -10,7 +10,7 @@ from playwright.sync_api import sync_playwright  # noqa: E402
 from test_server_http import Process, free_port  # noqa: E402
 from test_server_support import FEED, OPS, SCANNER, reset_body  # noqa: E402
 
-SHOTS = os.environ.get("DASHBOARD_SHOTS")       # a folder: keep a screenshot of every state
+SHOTS = os.environ.get("DASHBOARD_PAGE_SHOTS")  # a folder: a screenshot at each check
 
 
 def tid(name):
@@ -36,7 +36,7 @@ def browser():
         b.close()
 
 
-@pytest.fixture(params=[(390, 800), (1280, 900)], ids=["narrow", "wide"])
+@pytest.fixture(params=[(375, 800), (1440, 900)], ids=["narrow", "wide"])
 def page(browser, service, request):
     ctx = browser.new_context(viewport={"width": request.param[0], "height": request.param[1]})
     pg = ctx.new_page()
@@ -164,7 +164,7 @@ def test_an_ecosystem_with_nothing_says_so(page, service):
     page.select_option(tid("exposures-ecosystem"), "crane")
     page.wait_for_function("document.querySelector('[data-testid=\"exposures\"]')"
                            ".children.length === 0")
-    assert page.get_by_text("No open exposures here.").is_visible()
+    assert page.get_by_text("No open exposure involves a package in crane.").is_visible()
     shot(page, "empty")
 
 
@@ -217,3 +217,89 @@ def test_the_page_loads_nothing_from_another_host(page, service):
     open_dashboard(page, OPS)
     assert seen and all(u.startswith(page.base) for u in seen), seen
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def no_sideways_scroll(page):
+    return page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+
+def test_no_horizontal_scroll_in_any_state_even_with_long_ids(page, service):
+    long_id = "d" + "x" * 63
+    body = reset_body(deployments=2)
+    body["deployments"][0]["deployment_id"] = long_id
+    assert api(service, "POST", "/_test/reset", body)[0] == 204
+    for n, version in enumerate(("1.0.0", "1.1.0")):
+        api(service, "POST", "/releases", {"package": "a-very-long-package-name-" + "z" * 38,
+                                           "version": version, "day": 0}, FEED, f"r{n}")
+    api(service, "POST", "/advisories", {
+        "advisory_id": "A" * 64, "package": "a-very-long-package-name-" + "z" * 38,
+        "ranges": [{"introduced": None, "fixed": "1.1.0"}], "severity": 99, "likelihood": 1,
+        "day": 0}, FEED, "adv")
+    api(service, "POST", f"/deployments/{long_id}/scans", {"day": 0, "packages": [
+        {"package": "a-very-long-package-name-" + "z" * 38, "version": "1.0.0"}]}, SCANNER, "s")
+    page.goto(page.base + "/dashboard")
+    assert no_sideways_scroll(page)
+    open_dashboard(page, "wrong")
+    assert no_sideways_scroll(page)
+    shot(page, "error-long")
+    open_dashboard(page, OPS)
+    page.locator(f"{tid('exposures')} > *").first.wait_for()
+    assert no_sideways_scroll(page)
+    shot(page, "long-ids")
+    page.select_option(tid("exposures-ecosystem"), "crane")
+    page.wait_for_function("document.querySelector('[data-testid=\"exposures\"]')"
+                           ".children.length === 0")
+    assert no_sideways_scroll(page)
+
+
+def test_an_error_after_a_success_hides_the_fleet_that_was_shown(page, service):
+    seed(service, deployments=6)
+    open_dashboard(page, OPS)
+    assert page.locator(f"{tid('exposures')} > *").count() == 6
+    page.fill(tid("dashboard-token"), "revoked")
+    page.click(tid("dashboard-open"))
+    page.locator(f"{tid('dashboard-error')}:visible").wait_for()
+    assert page.locator(f"{tid('exposures')} > *").count() == 0
+    assert page.locator('[data-testid^="exposure-"]:visible').count() == 0
+    assert not page.locator(tid("summary-risk")).is_visible()
+    # a refresh with the bad token stays an error; the right token recovers
+    page.click(tid("dashboard-refresh"))
+    page.locator(f"{tid('dashboard-error')}:visible").wait_for()
+    page.fill(tid("dashboard-token"), OPS)
+    page.click(tid("dashboard-open"))
+    page.locator(f"{tid('summary-day')}:visible").wait_for()
+    assert not page.locator(tid("dashboard-error")).is_visible()
+
+
+def test_the_loading_state_is_shown_while_the_service_answers(page, service):
+    seed(service, deployments=3)
+    held = []
+    page.route("**/summary", lambda route: held.append(route))
+    page.goto(page.base + "/dashboard")
+    page.fill(tid("dashboard-token"), OPS)
+    page.click(tid("dashboard-open"))
+    page.get_by_text("Loading").wait_for()
+    assert page.locator(tid("dashboard-open")).is_disabled()
+    assert not page.locator(tid("summary-day")).is_visible()
+    shot(page, "loading")
+    page.wait_for_function("true")
+    while not held:
+        page.wait_for_timeout(20)
+    held[0].continue_()
+    page.locator(f"{tid('summary-day')}:visible").wait_for()
+    assert page.locator(tid("dashboard-open")).is_enabled()
+
+
+def test_the_page_can_be_used_from_the_keyboard(page, service):
+    seed(service, deployments=3)
+    page.goto(page.base + "/dashboard")
+    page.focus(tid("dashboard-token"))
+    page.keyboard.type(OPS)
+    page.keyboard.press("Enter")
+    page.locator(f"{tid('summary-day')}:visible").wait_for()
+    page.keyboard.press("Tab")
+    assert page.evaluate("document.activeElement.getAttribute('data-testid')") == \
+        "dashboard-open"
+    focus = page.evaluate("getComputedStyle(document.activeElement).outlineStyle")
+    assert focus != "none"
+    assert page.get_by_label("Ops token").is_visible() and page.get_by_label("Ecosystem").is_visible()
