@@ -15,12 +15,15 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import os
+
 from . import validate
 from .errors import ApiError
 from .journal import Journal
 
 FORMAT = "exposure-state"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2          # what an export writes
+IMPORT_VERSIONS = (1, 2)    # 1 is the stage-1 service's export
 MAX_BODY = 256 * 1024 * 1024      # state transfer
 SMALL_BODY = 1024 * 1024           # every other request
 KEY_MAX = 200
@@ -47,6 +50,9 @@ ROUTES = [
     ("POST", r"/releases", "release"),
     ("POST", r"/advisories", "advisory"),
     ("POST", r"/plans", "plan"),
+    ("POST", r"/yanks", "yank"),
+    ("POST", r"/freezes", "freeze"),
+    ("GET", r"/dashboard", "dashboard"),
     ("POST", r"/advisories/(?P<advisory_id>[^/]+)/exploited", "exploited"),
     ("GET", r"/advisories/(?P<advisory_id>[^/]+)", "get_advisory"),
     ("POST", r"/deployments/(?P<deployment_id>[^/]+)/scans", "scan"),
@@ -60,7 +66,8 @@ ROUTES = [(m, re.compile(p), n) for m, p, n in ROUTES]
 # who may call what (§5)
 ALLOWED = {
     "tokens": {"ops"}, "release": {"feed"}, "advisory": {"feed"}, "exploited": {"feed"},
-    "scan": {"scanner"}, "change": {"ops"}, "plan": {"ops"},
+    "scan": {"scanner"}, "change": {"ops"}, "plan": {"ops"}, "yank": {"feed"},
+    "freeze": {"team", "ops"},
     "get_deployment": {"team", "ops"}, "exposures": {"team", "ops"},
     "get_advisory": {"ops"}, "summary": {"ops"},
 }
@@ -71,7 +78,14 @@ OPS = {
                lambda f, ids, a, up: f.give_token(a["token"], a["day"], role=a["role"],
                                                   team_id=a["team_id"])),
     "release": (validate.release, 201,
-                lambda f, ids, a, up: f.release(a["package"], a["version"], a["day"])),
+                lambda f, ids, a, up: f.release(a["ecosystem"], a["package"], a["version"],
+                                                a["day"])),
+    "yank": (validate.yank, 200,
+             lambda f, ids, a, up: f.yank(a["ecosystem"], a["package"], a["version"],
+                                          a["day"])),
+    "freeze": (validate.freeze, 201,
+               lambda f, ids, a, up: f.freeze(a["deployment_id"], a["from"], a["until"],
+                                              a["day"])),
     "advisory": (validate.advisory, 201, lambda f, ids, a, up: f.publish(a)),
     "exploited": (validate.exploited, 200,
                   lambda f, ids, a, up: f.exploited(ids["advisory_id"], a["day"])),
@@ -82,8 +96,25 @@ OPS = {
                                               criticality=a["criticality"],
                                               windows=a["windows"])),
     "plan": (validate.plan, 201,
-             lambda f, ids, a, up: f.plan(a["day"], a["slots"], up)),
+             lambda f, ids, a, up: f.plan(a["day"], a["slots"], _upgrades(up))),
 }
+
+
+def _upgrades(listed):
+    """Recorded upgrades of a plan; those a stage-1 service wrote are in `plain`."""
+    if listed is None:
+        return None
+    return [{**u, "ecosystem": u.get("ecosystem", "plain")} if isinstance(u, dict) else u
+            for u in listed]
+
+
+def _without_ecosystem(value):
+    """`value` without any "ecosystem" key: what a stage-1 service would have answered."""
+    if isinstance(value, dict):
+        return {k: _without_ecosystem(v) for k, v in value.items() if k != "ecosystem"}
+    if isinstance(value, list):
+        return [_without_ecosystem(v) for v in value]
+    return value
 
 
 def route(method: str, path: str):
@@ -100,10 +131,10 @@ def route(method: str, path: str):
     raise ApiError(404, "not_found", "no such endpoint")
 
 
-def checksum(lines: list[str], day) -> str:
+def checksum(lines: list[str], day, version=FORMAT_VERSION) -> str:
     """sha256 over everything an export carries but the checksum: the format tag, its
     version, its day and the journal records."""
-    digest = hashlib.sha256(f"{FORMAT}/{FORMAT_VERSION}/{day!r}\n".encode())
+    digest = hashlib.sha256(f"{FORMAT}/{version!r}/{day!r}\n".encode())
     for line in lines:
         digest.update(line.encode())
         digest.update(b"\n")
@@ -138,6 +169,9 @@ class Service:
         self.make_fleet = fleet_factory
         self.lock = threading.RLock()
         self.journal = Journal(data_dir)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "dashboard.html"), "rb") as page:
+            self.dashboard = page.read()
         self.fleet = None
         self.lines: list[str] = []
         self.idem: dict = {}
@@ -147,9 +181,10 @@ class Service:
 
     # -- replaying ---------------------------------------------------------------------------
 
-    def _replay(self, lines: list[str], strict: bool = False):
+    def _replay(self, lines: list[str], strict: bool = False, legacy: bool = False):
         """The fleet and idempotency table a journal's lines describe. `strict` (an import)
-        also demands that every record is what this service would have written."""
+        also demands that every record is what this service would have written; `legacy`
+        that it is what the stage-1 service would have written."""
         fleet, idem = None, {}
         for line in lines:
             rec = json.loads(line)
@@ -179,11 +214,15 @@ class Service:
                 if name not in OPS:
                     raise ValueError("a record names no operation")
                 validator, want, call = OPS[name]
+                if legacy and (name in ("yank", "freeze") or '"ecosystem"' in dumps(req)
+                               or '"ecosystem"' in dumps(resp)):
+                    raise ValueError("a stage-1 service writes no such record")
                 args = validator(req)
                 if strict and args["day"] < fleet.day:
                     raise ValueError("a record's day is stale")
                 result = call(fleet, ids, args, rec.get("upgrades"))
-                if strict and dumps(result) != dumps(resp):
+                if strict and dumps(_without_ecosystem(result)) != \
+                        dumps(_without_ecosystem(resp)):
                     raise ValueError("a record's response is not what its request gives")
                 if status != want:
                     raise ValueError("a record's status does not fit its operation")
@@ -203,7 +242,8 @@ class Service:
     # -- entry point -------------------------------------------------------------------------
 
     def handle(self, method: str, target: str, headers: dict, raw: bytes):
-        """One request. `headers` has lower-case names. Returns (status, body bytes)."""
+        """One request. `headers` has lower-case names. Returns (status, body bytes), or
+        (status, body bytes, content type) for a page."""
         try:
             with self.lock:
                 return self._dispatch(method, target, headers, raw)
@@ -218,6 +258,8 @@ class Service:
         name, ids = route(method, parts.path)
         if name == "health":
             return 200, b'{"status":"ok"}'
+        if name == "dashboard":
+            return 200, self.dashboard, "text/html; charset=utf-8"
         if name in ("reset", "import", "export"):
             return getattr(self, "_" + name)(raw)
         role, team = self._caller(headers)
@@ -258,7 +300,7 @@ class Service:
         asked = parse_qs(query, keep_blank_values=True)
         flat = {}
         for key, values in asked.items():
-            if len(values) > 1 and key in ("deployment_id", "limit", "after"):
+            if len(values) > 1 and key in ("deployment_id", "limit", "after", "ecosystem"):
                 validate.fail(f"{key} is given twice")
             flat[key] = values[0]
         deployment_id = flat.get("deployment_id")
@@ -266,8 +308,8 @@ class Service:
             self._own_deployment(deployment_id, role, team)
         args = validate.exposure_query(flat)
         return fleet.exposures(team_id=team if role == "team" else None,
-                               deployment_id=deployment_id, limit=args["limit"],
-                               after=args["after"])
+                               deployment_id=deployment_id, ecosystem=args["ecosystem"],
+                               limit=args["limit"], after=args["after"])
 
     # -- mutations ---------------------------------------------------------------------------
 
@@ -289,6 +331,8 @@ class Service:
         key = headers.get("idempotency-key")
         if key is None or not 1 <= len(key) <= KEY_MAX:
             validate.fail(f"Idempotency-Key must be 1 to {KEY_MAX} characters")
+        if name == "freeze":
+            self._own_deployment(args["deployment_id"], who[0], who[1])
         scope = (who[0], who[1])
         fingerprint = _canonical(body)
         before = self.idem.get((scope, key))
@@ -354,14 +398,15 @@ class Service:
         if (not isinstance(document, dict)
                 or set(document) != {"format", "version", "day", "records", "checksum"}
                 or document.get("format") != FORMAT
-                or document.get("version") != FORMAT_VERSION
+                or document.get("version") not in IMPORT_VERSIONS
+                or type(document.get("version")) is not int
                 or not isinstance(document.get("records"), list)):
             validate.fail("this is not an export of this service")
         lines = [dumps(rec) for rec in document["records"]]
-        if document.get("checksum") != checksum(lines, document.get("day")):
+        if document.get("checksum") != checksum(lines, document.get("day"), document["version"]):
             validate.fail("the checksum of the records does not match")
         try:
-            fleet, idem = self._replay(lines, strict=True)
+            fleet, idem = self._replay(lines, strict=True, legacy=document["version"] == 1)
         except Exception as exc:  # pylint: disable=broad-except
             validate.fail(f"the document cannot be restored: {type(exc).__name__}")
         if document.get("day") != (fleet.day if fleet is not None else 0):
@@ -413,9 +458,9 @@ def make_server(service: Service, host: str, port: int) -> ThreadingHTTPServer:
                     size -= len(self.rfile.read(min(size, 1 << 20)) or b"\0" * size)
             return None
 
-        def _reply(self, status: int, body: bytes):
+        def _reply(self, status: int, body: bytes, kind="application/json"):
             head = [f"HTTP/1.1 {status} {HTTPStatus(status).phrase}",
-                    "Content-Type: application/json",
+                    f"Content-Type: {kind}",
                     f"Content-Length: {len(body)}"]
             if self.close_connection:
                 head.append("Connection: close")
@@ -432,8 +477,7 @@ def make_server(service: Service, host: str, port: int) -> ThreadingHTTPServer:
                 return self._reply(400, error_body("bad_request",
                                                    "the request body is unreadable"))
             headers = {k.lower(): v for k, v in self.headers.items()}
-            status, body = service.handle(self.command, self.path, headers, raw)
-            self._reply(status, body)
+            self._reply(*service.handle(self.command, self.path, headers, raw))
 
         def send_error(self, code, message=None, explain=None):  # the error envelope, always
             self.close_connection = True

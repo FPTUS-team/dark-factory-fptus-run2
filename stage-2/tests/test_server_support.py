@@ -43,7 +43,7 @@ class Api:
         if key not in (None, "auto"):
             hdrs["idempotency-key"] = key
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
-        status, out = self.service.handle(method, path, hdrs, data)
+        status, out = self.service.handle(method, path, hdrs, data)[:2]
         return status, (json.loads(out) if out else None)
 
     def get(self, path, token=None):

@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure · operations dashboard</title>
+<style>
+  :root {
+    --ink: #17202a; --muted: #5d6b7a; --line: #d5dce4; --paper: #f5f7fa; --card: #ffffff;
+    --accent: #1f5fbf; --accent-dark: #174a96;
+    --open: #2d6a4f; --open-bg: #e3f3ea;
+    --overdue: #9a5b00; --overdue-bg: #fdf0d5;
+    --exploited: #a1262c; --exploited-bg: #fbe3e4;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink);
+         font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  header { background: var(--ink); color: #fff; padding: 14px 20px; }
+  header h1 { margin: 0; font-size: 1.15rem; font-weight: 600; letter-spacing: .01em; }
+  header p { margin: 2px 0 0; color: #b8c4d1; font-size: .85rem; }
+  main { max-width: 1040px; margin: 0 auto; padding: 20px; }
+  section { margin-bottom: 24px; }
+  h2 { font-size: 1rem; margin: 0 0 10px; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+           padding: 16px; }
+  .token-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 240px; min-width: 0; }
+  .field.small { flex: 0 1 220px; }
+  label { font-size: .8rem; font-weight: 600; color: var(--muted); }
+  input, select { font: inherit; padding: 9px 10px; border: 1px solid #aab6c3;
+                  border-radius: 6px; background: #fff; color: var(--ink); width: 100%; }
+  input:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 3px solid #8db6f0; outline-offset: 1px; }
+  button { font: inherit; font-weight: 600; padding: 9px 16px; border-radius: 6px; cursor: pointer;
+           border: 1px solid var(--accent); background: var(--accent); color: #fff; }
+  button:hover { background: var(--accent-dark); }
+  button.secondary { background: #fff; color: var(--accent); }
+  button.secondary:hover { background: #eaf1fb; }
+  button:disabled { opacity: .55; cursor: progress; }
+  .status:empty { display: none; }
+  .status { margin: 10px 0 0; min-height: 1.3em; color: var(--muted); font-size: .9rem; }
+  .error { margin: 12px 0 0; padding: 10px 12px; border-radius: 6px; background: var(--exploited-bg);
+           border: 1px solid #e3a6a9; color: #7a1b20; font-weight: 600; }
+  [hidden] { display: none !important; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+          padding: 12px 14px; }
+  .card .label { display: block; font-size: .78rem; font-weight: 600; color: var(--muted);
+                 text-transform: uppercase; letter-spacing: .04em; }
+  .card .value { display: block; font-size: 1.6rem; font-weight: 700; margin-top: 2px;
+                 font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end;
+             justify-content: space-between; margin-bottom: 10px; }
+  .rows { display: flex; flex-direction: column; gap: 8px; }
+  .row { display: grid; grid-template-columns: 1.4fr 1.2fr 1fr 1fr .9fr; gap: 6px 14px;
+         align-items: center; background: var(--card); border: 1px solid var(--line);
+         border-left-width: 5px; border-radius: 8px; padding: 10px 14px; }
+  .row.state-open { border-left-color: var(--open); }
+  .row.state-overdue { border-left-color: var(--overdue); }
+  .row.state-exploited { border-left-color: var(--exploited); }
+  .cell .k { display: block; font-size: .72rem; color: var(--muted); text-transform: uppercase;
+             letter-spacing: .04em; }
+  .cell .v { display: block; font-weight: 600; overflow-wrap: anywhere; }
+  .ids { font-weight: 700; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .85rem;
+           font-weight: 700; }
+  .badge.state-open { background: var(--open-bg); color: var(--open); }
+  .badge.state-overdue { background: var(--overdue-bg); color: var(--overdue); }
+  .badge.state-exploited { background: var(--exploited-bg); color: var(--exploited); }
+  .empty, .note { color: var(--muted); padding: 14px 4px; }
+  @media (max-width: 760px) {
+    main { padding: 14px; }
+    .row { grid-template-columns: 1fr 1fr; }
+    .row .cell.wide { grid-column: 1 / -1; }
+    .field, .field.small { flex: 1 1 100%; }
+    button { flex: 1 1 auto; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Exposure</h1>
+  <p>Operations dashboard: what the fleet runs and what it is exposed to</p>
+</header>
+<main>
+  <section class="panel" aria-label="Access">
+    <form class="token-form" id="token-form" autocomplete="off">
+      <div class="field">
+        <label for="token">Ops token</label>
+        <input id="token" data-testid="dashboard-token" type="password" spellcheck="false"
+               autocomplete="off" placeholder="Paste the ops token">
+      </div>
+      <button type="submit" id="open" data-testid="dashboard-open">Open</button>
+      <button type="button" id="refresh" class="secondary" data-testid="dashboard-refresh">
+        Refresh</button>
+    </form>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <div class="error" id="error" data-testid="dashboard-error" role="alert" hidden></div>
+  </section>
+
+  <section id="summary" aria-label="Summary" hidden>
+    <h2>Fleet summary</h2>
+    <div class="cards">
+      <div class="card"><span class="label">Day</span>
+        <span class="value" data-testid="summary-day" id="s-day"></span></div>
+      <div class="card"><span class="label">Open exposures</span>
+        <span class="value" data-testid="summary-open-exposures" id="s-open"></span></div>
+      <div class="card"><span class="label">Overdue</span>
+        <span class="value" data-testid="summary-overdue" id="s-overdue"></span></div>
+      <div class="card"><span class="label">Exploited open</span>
+        <span class="value" data-testid="summary-exploited-open" id="s-exploited"></span></div>
+      <div class="card"><span class="label">Risk</span>
+        <span class="value" data-testid="summary-risk" id="s-risk"></span></div>
+    </div>
+  </section>
+
+  <section id="listing" aria-label="Exposures" hidden>
+    <div class="toolbar">
+      <h2 style="margin:0">Open exposures</h2>
+      <div class="field small">
+        <label for="ecosystem">Ecosystem</label>
+        <select id="ecosystem" data-testid="exposures-ecosystem">
+          <option value="">All ecosystems</option>
+          <option value="plain">plain</option>
+          <option value="wren">wren</option>
+          <option value="heron">heron</option>
+          <option value="crane">crane</option>
+        </select>
+      </div>
+    </div>
+    <div class="rows" id="exposures" data-testid="exposures"></div>
+    <p class="empty" id="empty" hidden>No open exposures here.</p>
+    <p class="note" id="more" hidden>More exposures exist than the 50 shown.</p>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var token = "";            // the token of the last successful open
+  var opened = false;
+  var serial = 0;            // answers of an earlier request are dropped
+
+  function setBusy(busy) {
+    $("open").disabled = busy;
+    $("refresh").disabled = busy;
+    $("ecosystem").disabled = busy;
+    $("status").textContent = busy ? "Loading…" : "";
+  }
+
+  function showError(message) {
+    opened = false;
+    $("error").textContent = message;
+    $("error").hidden = false;
+    $("summary").hidden = true;
+    $("listing").hidden = true;
+    $("exposures").textContent = "";
+    ["s-day", "s-open", "s-overdue", "s-exploited", "s-risk"].forEach(function (id) {
+      $(id).textContent = "";
+    });
+  }
+
+  function request(path, bearer) {
+    return fetch(path, { headers: { "Authorization": "Bearer " + bearer },
+                         cache: "no-store" });
+  }
+
+  function cell(testid, label, text, extra) {
+    var box = document.createElement("div");
+    box.className = "cell" + (extra ? " " + extra : "");
+    var k = document.createElement("span");
+    k.className = "k";
+    k.textContent = label;
+    var v = document.createElement("span");
+    v.className = "v";
+    v.setAttribute("data-testid", testid);
+    v.textContent = text;
+    box.appendChild(k);
+    box.appendChild(v);
+    return box;
+  }
+
+  function stateOf(e) {
+    return e.exploited ? "exploited" : (e.overdue ? "overdue" : "open");
+  }
+
+  function row(e) {
+    var id = "exposure-" + e.deployment_id + "/" + e.advisory_id;
+    var state = stateOf(e);
+    var node = document.createElement("div");
+    node.className = "row state-" + state;
+    node.setAttribute("data-testid", id);
+    var who = document.createElement("div");
+    who.className = "cell wide";
+    var k = document.createElement("span");
+    k.className = "k";
+    k.textContent = "Deployment · advisory";
+    var v = document.createElement("span");
+    v.className = "v ids";
+    v.textContent = e.deployment_id + " · " + e.advisory_id;
+    who.appendChild(k);
+    who.appendChild(v);
+    node.appendChild(who);
+    node.appendChild(cell(id + "-package", "Package", e.ecosystem + " " + e.package));
+    node.appendChild(cell(id + "-version", "Version", e.version));
+    node.appendChild(cell(id + "-due", "Fix by day", String(e.fix_by)));
+    var st = cell(id + "-state", "State", state);
+    st.lastChild.className = "v badge state-" + state;
+    st.lastChild.style.alignSelf = "flex-start";
+    node.appendChild(st);
+    return node;
+  }
+
+  async function load(bearer) {
+    var mine = ++serial;
+    setBusy(true);
+    $("error").hidden = true;
+    try {
+      if (!/^[\x21-\x7e]+$/.test(bearer)) {      // cannot be a header value, so not a token
+        showError("That token is not the ops token.");
+        return;
+      }
+      var filter = $("ecosystem").value;
+      var summary = await request("/summary", bearer);
+      if (summary.status === 401 || summary.status === 403) {
+        if (mine === serial) showError("That token is not the ops token.");
+        return;
+      }
+      if (!summary.ok) throw new Error("summary " + summary.status);
+      var listed = await request("/exposures?limit=50" +
+                                 (filter ? "&ecosystem=" + encodeURIComponent(filter) : ""),
+                                 bearer);
+      if (listed.status === 401 || listed.status === 403) {
+        if (mine === serial) showError("That token is not the ops token.");
+        return;
+      }
+      if (!listed.ok) throw new Error("exposures " + listed.status);
+      var s = await summary.json();
+      var l = await listed.json();
+      if (mine !== serial) return;
+      token = bearer;
+      opened = true;
+      $("s-day").textContent = String(s.day);
+      $("s-open").textContent = String(s.open_exposures);
+      $("s-overdue").textContent = String(s.overdue);
+      $("s-exploited").textContent = String(s.exploited_open);
+      $("s-risk").textContent = String(s.risk);
+      var rows = $("exposures");
+      var fresh = document.createDocumentFragment();
+      l.exposures.slice(0, 50).forEach(function (e) { fresh.appendChild(row(e)); });
+      rows.textContent = "";
+      rows.appendChild(fresh);
+      $("empty").hidden = l.exposures.length > 0;
+      $("more").hidden = !l.has_more;
+      $("summary").hidden = false;
+      $("listing").hidden = false;
+    } catch (err) {
+      if (mine === serial) showError("The service could not be reached. Try again.");
+    } finally {
+      if (mine === serial) setBusy(false);
+    }
+  }
+
+  $("token-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    load($("token").value.trim());
+  });
+  $("refresh").addEventListener("click", function () {
+    load(opened ? token : $("token").value.trim());
+  });
+  $("ecosystem").addEventListener("change", function () {
+    if (opened) load(token);
+  });
+})();
+</script>
+</body>
+</html>

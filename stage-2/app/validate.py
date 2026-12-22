@@ -54,9 +54,17 @@ def _int_between(body, name: str, low: int, high: int) -> int:
     return value
 
 
-def _version(value, what="version") -> str:
-    if versions.parse(value) is None:
-        fail(f"{what} is not a version")
+def _ecosystem(body) -> str:
+    """The ecosystem a record names, `plain` when it names none."""
+    ecosystem = body.get("ecosystem", "plain")
+    if not isinstance(ecosystem, str) or ecosystem not in versions.ECOSYSTEMS:
+        fail("ecosystem is plain, wren, heron or crane")
+    return ecosystem
+
+
+def _version(ecosystem: str, value, what="version") -> str:
+    if versions.parse(ecosystem, value) is None:
+        fail(f"{what} is not a {ecosystem} version")
     return value
 
 
@@ -85,33 +93,54 @@ def _criticality(value) -> int:
 # ---- request bodies -----------------------------------------------------------------------
 
 def release(body) -> dict:
-    _object(body, ("package", "version", "day"))
-    return {"package": _package(body["package"]), "version": _version(body["version"]),
-            "day": _day(body)}
+    _object(body, ("package", "version", "day"), ("ecosystem",))
+    ecosystem = _ecosystem(body)
+    return {"ecosystem": ecosystem, "package": _package(body["package"]),
+            "version": _version(ecosystem, body["version"]), "day": _day(body)}
 
 
-def _range(one) -> dict:
+def yank(body) -> dict:
+    return release(body)
+
+
+def freeze(body) -> dict:
+    _object(body, ("deployment_id", "from", "until", "day"))
+    if not is_id(body["deployment_id"]):
+        fail("deployment_id is not a valid id")
+    day = _day(body)
+    start, until = body["from"], body["until"]
+    if not is_int(start) or start < day:
+        fail("from is a day, at least day")
+    if not is_int(until) or until < start:
+        fail("until is a day, at least from")
+    return {"deployment_id": body["deployment_id"], "from": start, "until": until, "day": day}
+
+
+def _range(ecosystem: str, one) -> dict:
     _object(one, ("introduced", "fixed"), what="a range")
     introduced, fixed = one["introduced"], one["fixed"]
     if introduced is not None:
-        _version(introduced, "introduced")
+        _version(ecosystem, introduced, "introduced")
     if fixed is not None:
-        _version(fixed, "fixed")
+        _version(ecosystem, fixed, "fixed")
     if introduced is not None and fixed is not None \
-            and not versions.key(introduced) < versions.key(fixed):
+            and not versions.key(ecosystem, introduced) < versions.key(ecosystem, fixed):
         fail("introduced must be older than fixed")
     return {"introduced": introduced, "fixed": fixed}
 
 
 def advisory(body) -> dict:
-    _object(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    _object(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+            ("ecosystem",))
     if not is_id(body["advisory_id"]):
         fail("advisory_id is not a valid id")
+    ecosystem = _ecosystem(body)
     ranges = body["ranges"]
     if not isinstance(ranges, list) or not 1 <= len(ranges) <= MAX_RANGES:
         fail(f"ranges holds 1 to {MAX_RANGES} ranges")
-    return {"advisory_id": body["advisory_id"], "package": _package(body["package"]),
-            "ranges": [_range(one) for one in ranges],
+    return {"advisory_id": body["advisory_id"], "ecosystem": ecosystem,
+            "package": _package(body["package"]),
+            "ranges": [_range(ecosystem, one) for one in ranges],
             "severity": _int_between(body, "severity", 0, 100),
             "likelihood": _int_between(body, "likelihood", 0, 1000),
             "day": _day(body)}
@@ -129,12 +158,14 @@ def scan(body) -> dict:
         fail("packages must be a list")
     seen, listed = set(), []
     for one in packages:
-        _object(one, ("package", "version"), what="a package entry")
+        _object(one, ("package", "version"), ("ecosystem",), what="a package entry")
+        ecosystem = _ecosystem(one)
         name = _package(one["package"])
-        if name in seen:
-            fail(f"{name} is listed twice")
-        seen.add(name)
-        listed.append({"package": name, "version": _version(one["version"])})
+        if (ecosystem, name) in seen:
+            fail(f"{ecosystem} {name} is listed twice")
+        seen.add((ecosystem, name))
+        listed.append({"ecosystem": ecosystem, "package": name,
+                       "version": _version(ecosystem, one["version"])})
     return {"day": _day(body), "packages": listed}
 
 
@@ -216,8 +247,14 @@ def reset(body) -> dict:
 # ---- query of GET /exposures --------------------------------------------------------------
 
 def exposure_query(query: dict[str, str]) -> dict:
-    """`limit` and `after` of a listing; `deployment_id` is checked by the caller against the
-    fleet. Returns {"limit": int, "after": (deployment_id, advisory_id) | None}."""
+    """`limit`, `after` and `ecosystem` of a listing; `deployment_id` is checked by the caller
+    against the fleet. Returns {"limit", "after": (deployment_id, advisory_id) | None,
+    "ecosystem": str | None}."""
+    ecosystem = None
+    if "ecosystem" in query:
+        ecosystem = query["ecosystem"]
+        if ecosystem not in versions.ECOSYSTEMS:
+            fail("ecosystem is plain, wren, heron or crane")
     limit = 100
     if "limit" in query:
         text = query["limit"]
@@ -230,4 +267,4 @@ def exposure_query(query: dict[str, str]) -> dict:
         if len(parts) != 2 or not is_id(parts[0]) or not is_id(parts[1]):
             fail("after is <deployment_id>/<advisory_id>")
         after = (parts[0], parts[1])
-    return {"limit": limit, "after": after}
+    return {"limit": limit, "after": after, "ecosystem": ecosystem}
