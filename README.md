@@ -114,7 +114,7 @@ export sets the history floor to its last day. The dashboard shows `via` beside 
 `measure.py` (quarter loss) and `profile_plans.py` (profile of `POST /plans` on the stress world).
 Harness: `--stage 3` claims stage 3 (the stage 4 suite fails, as expected).
 
-## Stage 4: revisions, late scans and accepted risk (`stage-4/`, in progress)
+## Stage 4: revisions, late scans and accepted risk (`stage-4/`, closed)
 
 The feed can amend an advisory's ranges or severity (`POST /advisories/{id}/amendments`) or
 withdraw it (`/withdrawal`); an exploit flag may say since which day (`since`). A scan may arrive
@@ -128,8 +128,17 @@ fixes the history floor at its last day). The dashboard shows "accepted until N"
 advisories say now (amended, withdrawn, exploited since) and has a "Read an earlier day" panel
 (`stage-4/docs/dashboard/`).
 
-Accepted so far: the server, validation, journal, imports and dashboard (verifier, at `0aa32df`),
-with the model and planner items of the stage still open. Build, run and test it as above with
-`stage-4` for N (`docker build -t exposure-stage-4 .` in `stage-4/`; `PORT=8101 DATA_DIR=./data
-python -m app`; `python -m pytest tests -q`; `harness run ... --stage 4`, isolated mode for the
-final check). This section is closed when stage 4 closes.
+Closed and frozen at `f5e46bf` (18:53). The verifier's closing check on the Mac (Docker with 2
+CPUs and 3 GiB, one check at a time) passes: the stage-1, stage-2 and stage-3 trees equal those at
+`1a21cdc`, `3dc3cd1` and `3d1529f`; 2003 test ids at `b049337` and 2230 now, none removed; pytest
+2218 passed, 12 skipped in 87 s; harness `--stage 4 --mode isolated` claims stage 4; 331 HTTP
+checks passed; the `world_4` quarters over HTTP (all four profiles, normal and largest) 8 passed,
+slowest request 0.126 s; stress at 180 days against the image: plans mean 145 ms, p95 269 ms, max
+291 ms, reads max 133 ms; after SIGKILL 12 keyed writes replay identically and the service is
+healthy in 0.56 s; replays of stage-1, stage-2 and stage-3 exports (94, 121 and 133) show no
+difference and forged documents are 422; on fresh seeds the mean Exposure over 16 quarters is
+68.9. The last item of the stage, `a29ea46`, stops a plan leaving cyclic garbage (the next request
+used to pay about 137 ms to collect it); its test is `stage-4/tests/test_planner_garbage.py`.
+Build, run and test it as above with N = 4 (`docker build -t exposure-stage-4 .` in `stage-4/`;
+`PORT=8101 DATA_DIR=./data python -m app`; `python -m pytest tests -q`; `harness run ... --stage 4`,
+isolated mode for the final check).
