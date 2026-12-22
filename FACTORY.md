@@ -255,8 +255,8 @@ the closing verdict about 19:16. The stages therefore took about 0 h 37, 0 h 35,
 2 h 37. The time of stages 3 and 4 went mostly into the planner at full volume: the rule-4 budget,
 plan speed and the garbage-collection tail (section 5).
 
-From the one human message (05:34:40 UTC) to the lead's final report (12:20:10 UTC) the run took
-6 h 45 min. The activity above starts a few minutes earlier because each seat was tested before the
+From the one human message (05:34:40 UTC) to the lead's final report (12:20:09 UTC) the run took
+6 h 45 min; `room.json` holds that one human message and 231 messages from the seats. The activity above starts a few minutes earlier because each seat was tested before the
 dispatch.
 
 ## 9. The practice run, and what people did
