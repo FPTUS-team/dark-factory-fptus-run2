@@ -80,6 +80,19 @@
   .row.state-open { border-left-color: var(--open); }
   .row.state-overdue { border-left-color: var(--overdue); }
   .row.state-exploited { border-left-color: var(--exploited); }
+  .row.accepted { background: #f1f4f7; }
+  .row.accepted .badge { opacity: .75; }
+  .notes { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .notes:empty { display: none; }
+  .chip { display: inline-block; padding: 1px 10px; border-radius: 999px; font-size: .8rem;
+          font-weight: 600; background: #e5eaf0; color: #33414f; overflow-wrap: anywhere; }
+  .chip.accepted { background: #d9e8fb; color: #144a9a; }
+  .chip.withdrawn { background: #e9e0f5; color: #53338a; }
+  .chip.amended { background: #fdf0d2; color: #6f4a06; }
+  .chip.since { background: var(--exploited-bg); color: var(--exploited); }
+  details.past { margin-top: 12px; }
+  details.past summary { cursor: pointer; color: var(--accent-dark); font-weight: 600; }
+  details.past .fields { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 8px; }
   .cell { min-width: 0; }
   .cell .k { display: block; font-size: .72rem; color: var(--muted); text-transform: uppercase;
              letter-spacing: .05em; font-weight: 700; }
@@ -135,6 +148,21 @@
       <button type="button" id="refresh" class="secondary" data-testid="dashboard-refresh">
         Refresh</button>
     </form>
+    <details class="past" id="past">
+      <summary>Read an earlier day</summary>
+      <div class="fields">
+        <div class="field small">
+          <label for="as-of">Day to read</label>
+          <input id="as-of" data-testid="dashboard-as-of" inputmode="numeric" autocomplete="off"
+                 placeholder="the latest day">
+        </div>
+        <div class="field small">
+          <label for="known">As known at the end of day</label>
+          <input id="known" data-testid="dashboard-known" inputmode="numeric"
+                 autocomplete="off" placeholder="today">
+        </div>
+      </div>
+    </details>
     <p class="hint" id="hint">Enter the ops token and press Open to read the fleet.</p>
     <p class="status" id="status" role="status" aria-live="polite"></p>
     <div class="error" id="error" data-testid="dashboard-error" role="alert" hidden></div>
@@ -199,6 +227,8 @@
     $("open").disabled = busy;
     $("refresh").disabled = busy;
     $("ecosystem").disabled = busy;
+    $("as-of").disabled = busy;
+    $("known").disabled = busy;
     var status = $("status");
     status.textContent = "";
     if (busy) {
@@ -242,6 +272,14 @@
     return box;
   }
 
+  function chip(kind, text, testid) {
+    var node = document.createElement("span");
+    node.className = "chip " + kind;
+    node.setAttribute("data-testid", testid);
+    node.textContent = text;
+    return node;
+  }
+
   function stateOf(e) {
     return e.exploited ? "exploited" : (e.overdue ? "overdue" : "open");
   }
@@ -252,6 +290,7 @@
     var node = document.createElement("div");
     node.className = "row state-" + state;
     node.setAttribute("data-testid", id);
+    node.setAttribute("data-advisory", e.advisory_id);
     var who = document.createElement("div");
     who.className = "cell wide";
     var k = document.createElement("span");
@@ -277,7 +316,57 @@
     st.lastChild.className = "v badge state-" + state;
     st.lastChild.style.alignSelf = "flex-start";
     node.appendChild(st);
+    var notes = document.createElement("div");
+    notes.className = "notes";
+    if (e.accepted_until !== null && e.accepted_until !== undefined) {
+      node.className += " accepted";
+      notes.appendChild(chip("accepted", "accepted until " + e.accepted_until, id + "-accepted"));
+    }
+    node.appendChild(notes);
     return node;
+  }
+
+  // What the advisories of the listed rows say now: amended, withdrawn, exploited since.
+  // A note that cannot be read is left out; the rows do not depend on it.
+  async function annotate(bearer, listed, mine) {
+    var seen = {};
+    listed.forEach(function (e) { seen[e.advisory_id] = true; });
+    await Promise.all(Object.keys(seen).map(async function (advisory) {
+      try {
+        var got = await request("/advisories/" + encodeURIComponent(advisory), bearer);
+        if (!got.ok) return;
+        var a = (await got.json()).advisory;
+        if (mine !== serial) return;
+        listed.forEach(function (e) {
+          if (e.advisory_id !== advisory) return;
+          var id = "exposure-" + e.deployment_id + "/" + e.advisory_id;
+          var notes = document.querySelector('[data-testid="' + id + '"] .notes');
+          if (!notes) return;
+          if (a.amended_day !== null && a.amended_day !== undefined) {
+            notes.appendChild(chip("amended", "advisory amended day " + a.amended_day,
+                                   id + "-amended"));
+          }
+          if (a.withdrawn_day !== null && a.withdrawn_day !== undefined) {
+            notes.appendChild(chip("withdrawn", "advisory withdrawn day " + a.withdrawn_day,
+                                   id + "-withdrawn"));
+          }
+          if (a.exploited_day !== null && a.exploited_day !== undefined) {
+            notes.appendChild(chip("since", "exploited since day " + a.exploited_day,
+                                   id + "-exploited-since"));
+          }
+        });
+      } catch (err) { /* no note */ }
+    }));
+  }
+
+  function pastQuery() {
+    var asOf = $("as-of").value.trim(), known = $("known").value.trim();
+    if (!asOf && !known) return "";
+    if ((asOf && !/^[0-9]{1,15}$/.test(asOf)) || (known && !/^[0-9]{1,15}$/.test(known))) {
+      return null;
+    }
+    if (known && !asOf) return null;
+    return "as_of=" + asOf + (known ? "&known=" + known : "");
   }
 
   async function load(bearer) {
@@ -290,15 +379,24 @@
         return;
       }
       var filter = $("ecosystem").value;
-      var summary = await request("/summary", bearer);
+      var past = pastQuery();
+      if (past === null) {
+        showError("Days are whole numbers, and a day known needs the day to read.");
+        return;
+      }
+      var summary = await request("/summary" + (past ? "?" + past : ""), bearer);
       if (summary.status === 401 || summary.status === 403) {
         if (mine === serial) showError("That token is not the ops token.");
         return;
       }
+      if (summary.status === 422 && past) {
+        if (mine === serial) showError("The service cannot read that day. Choose a day it has accepted.");
+        return;
+      }
       if (!summary.ok) throw new Error("summary " + summary.status);
       var listed = await request("/exposures?limit=" + LIMIT +
-                                 (filter ? "&ecosystem=" + encodeURIComponent(filter) : ""),
-                                 bearer);
+                                 (filter ? "&ecosystem=" + encodeURIComponent(filter) : "") +
+                                 (past ? "&" + past : ""), bearer);
       if (listed.status === 401 || listed.status === 403) {
         if (mine === serial) showError("That token is not the ops token.");
         return;
@@ -314,7 +412,11 @@
       $("s-overdue").textContent = String(s.overdue);
       $("s-exploited").textContent = String(s.exploited_open);
       $("s-risk").textContent = String(s.risk);
-      $("asof").textContent = "As of day " + s.day + ", the latest day the service has accepted.";
+      var known = $("known").value.trim();
+      $("asof").textContent = !past ?
+        "As of day " + s.day + ", the latest day the service has accepted." :
+        "Day " + s.day + " as " + (known ?
+          "the service knew it at the end of day " + known + "." : "it is known now.");
       var rows = $("exposures");
       var fresh = document.createDocumentFragment();
       l.exposures.slice(0, LIMIT).forEach(function (e) { fresh.appendChild(row(e)); });
@@ -335,6 +437,7 @@
       $("hint").hidden = true;
       $("summary").hidden = false;
       $("listing").hidden = false;
+      annotate(bearer, l.exposures.slice(0, LIMIT), mine);
     } catch (err) {
       if (mine === serial) showError("The service could not be reached. Try again.");
     } finally {
@@ -348,6 +451,14 @@
   });
   $("refresh").addEventListener("click", function () {
     load(opened ? token : $("token").value.trim());
+  });
+  ["as-of", "known"].forEach(function (id) {
+    $(id).addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        load(opened ? token : $("token").value.trim());
+      }
+    });
   });
   $("ecosystem").addEventListener("change", function () {
     if (opened) load(token);

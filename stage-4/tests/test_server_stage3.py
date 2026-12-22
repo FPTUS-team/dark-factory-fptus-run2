@@ -259,7 +259,7 @@ def test_a_stage2_export_continues_the_quarter(old, tmp_path):
         assert api.get(path, OPS)[0] == 200
     new = api.get("/exposures", OPS)[1]["exposures"]
     was = old.request("GET", "/exposures", token=OPS)[1]["exposures"]
-    assert [{k: v for k, v in r.items() if k != "via"} for r in new] == was
+    assert [{k: v for k, v in r.items() if k not in ("via", "accepted_until")} for r in new] == was
     assert all(isinstance(r["via"], list) for r in new)
     # its releases require nothing, and the quarter goes on with stage-3 features
     assert api.post("/releases", rel("libz", "1.4.0", day=9, ecosystem="wren"), "feed-2")[0] == 201
@@ -321,7 +321,7 @@ def test_the_floor_survives_a_restart_and_a_second_export(old, tmp_path):
     assert api.get("/summary?as_of=8", OPS)[0] == 422
     assert (api.get("/summary?as_of=10", OPS), api.get("/summary?as_of=9", OPS)) == before
     _, again = api.call("GET", "/_test/export")
-    assert again["version"] == 3
+    assert again["version"] == 4
     other = Api(tmp_path / "again")
     assert other.call("POST", "/_test/import", again)[0] == 204
     assert other.get("/summary?as_of=8", OPS)[0] == 422

@@ -22,8 +22,9 @@ from .errors import ApiError
 from .journal import Journal
 
 FORMAT = "exposure-state"
-FORMAT_VERSION = 3          # what an export writes
-IMPORT_VERSIONS = (1, 2, 3)  # 1 and 2 are the stage-1 and stage-2 services' exports
+FORMAT_VERSION = 4          # what an export writes
+IMPORT_VERSIONS = (1, 2, 3, 4)  # 1 to 3 are the earlier services' exports
+LATE = 14                   # a scan may be this many days older than the highest accepted day
 MAX_BODY = 256 * 1024 * 1024      # state transfer
 SMALL_BODY = 1024 * 1024           # every other request
 KEY_MAX = 200
@@ -53,7 +54,10 @@ ROUTES = [
     ("POST", r"/yanks", "yank"),
     ("POST", r"/freezes", "freeze"),
     ("GET", r"/dashboard", "dashboard"),
+    ("POST", r"/acceptances", "acceptance"),
     ("POST", r"/advisories/(?P<advisory_id>[^/]+)/exploited", "exploited"),
+    ("POST", r"/advisories/(?P<advisory_id>[^/]+)/amendments", "amendment"),
+    ("POST", r"/advisories/(?P<advisory_id>[^/]+)/withdrawal", "withdrawal"),
     ("GET", r"/advisories/(?P<advisory_id>[^/]+)", "get_advisory"),
     ("POST", r"/deployments/(?P<deployment_id>[^/]+)/scans", "scan"),
     ("POST", r"/deployments/(?P<deployment_id>[^/]+)/changes", "change"),
@@ -67,7 +71,8 @@ ROUTES = [(m, re.compile(p), n) for m, p, n in ROUTES]
 ALLOWED = {
     "tokens": {"ops"}, "release": {"feed"}, "advisory": {"feed"}, "exploited": {"feed"},
     "scan": {"scanner"}, "change": {"ops"}, "plan": {"ops"}, "yank": {"feed"},
-    "freeze": {"team", "ops"},
+    "freeze": {"team", "ops"}, "acceptance": {"team", "ops"},
+    "amendment": {"feed"}, "withdrawal": {"feed"},
     "get_deployment": {"team", "ops"}, "exposures": {"team", "ops"},
     "get_advisory": {"ops"}, "summary": {"ops"},
 }
@@ -88,7 +93,18 @@ OPS = {
                                               a["day"])),
     "advisory": (validate.advisory, 201, lambda f, ids, a, up: f.publish(a)),
     "exploited": (validate.exploited, 200,
-                  lambda f, ids, a, up: f.exploited(ids["advisory_id"], a["day"])),
+                  lambda f, ids, a, up: _wrap("advisory", f.exploited(
+                      ids["advisory_id"], a["day"], since=a["since"]))),
+    "amendment": (validate.amendment, 200,
+                  lambda f, ids, a, up: _wrap("advisory", f.amend(
+                      ids["advisory_id"], a["day"], ranges=a["ranges"],
+                      severity=a["severity"]))),
+    "withdrawal": (validate.withdrawal, 200,
+                   lambda f, ids, a, up: _wrap("advisory", f.withdraw(
+                       ids["advisory_id"], a["day"]))),
+    "acceptance": (validate.acceptance, 201,
+                   lambda f, ids, a, up: _wrap("acceptance", f.accept(
+                       a["deployment_id"], a["advisory_id"], a["until"], a["day"]))),
     "scan": (validate.scan, 200,
              lambda f, ids, a, up: f.scan(ids["deployment_id"], a["day"], a["packages"])),
     "change": (validate.change, 200,
@@ -100,6 +116,13 @@ OPS = {
 }
 
 
+def _wrap(key, value):
+    """`value` as {key: value}, unless the model already answered that way."""
+    if isinstance(value, dict) and set(value) == {key}:
+        return value
+    return {key: value}
+
+
 def _upgrades(listed):
     """Recorded upgrades of a plan; those a stage-1 service wrote are in `plain`."""
     if listed is None:
@@ -109,15 +132,33 @@ def _upgrades(listed):
 
 
 LATER_FIELDS = ("ecosystem", "requires", "via")   # what stage 2 and stage 3 added to answers
+STAGE_4_FIELDS = ("amended_day", "withdrawn_day", "accepted_until")   # and stage 4
+STAGE_4_PATHS = ("amendment", "withdrawal", "acceptance")
 
 
-def _without_ecosystem(value):
+def _without_ecosystem(value, fields=LATER_FIELDS):
     """`value` without the fields later stages added: what an earlier service answered."""
     if isinstance(value, dict):
-        return {k: _without_ecosystem(v) for k, v in value.items() if k not in LATER_FIELDS}
+        return {k: _without_ecosystem(v, fields) for k, v in value.items() if k not in fields}
     if isinstance(value, list):
-        return [_without_ecosystem(v) for v in value]
+        return [_without_ecosystem(v, fields) for v in value]
     return value
+
+
+def _has_key(value, names) -> bool:
+    if isinstance(value, dict):
+        return any(k in names or _has_key(v, names) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_key(v, names) for v in value)
+    return False
+
+
+def _oldest_day(fleet, name: str, stage: int = FORMAT_VERSION) -> int:
+    """The lowest `day` a request may carry: the highest accepted day, and for a scan of this
+    service up to `LATE` days less (never before what the history floor hides)."""
+    if name == "scan" and stage >= 4:
+        return max(fleet.day - LATE, fleet.history_floor)
+    return fleet.day
 
 
 def route(method: str, path: str):
@@ -187,9 +228,17 @@ class Service:
     def _replay(self, lines: list[str], strict: bool = False, stage: int = FORMAT_VERSION):
         """The fleet and idempotency table a journal's lines describe. `strict` (an import)
         also demands that every record is what this service would have written; `stage` is
-        the service whose records they must be (1, 2 or this one, 3)."""
+        the service whose records they must be (1, 2, 3 or this one, 4)."""
         fleet, idem = None, {}
-        for line in lines:
+        inherited = 0       # what a service of this stage wrote after its last import starts here
+        if strict and stage == FORMAT_VERSION:
+            for number, line in enumerate(lines):
+                rec = json.loads(line)
+                if isinstance(rec, dict) and rec.get("t") == "floor":
+                    inherited = number
+        for number, line in enumerate(lines):
+            # the records before an import's floor were written by an earlier service
+            here = 3 if number < inherited else stage
             rec = json.loads(line)
             if not isinstance(rec, dict):
                 raise ValueError("a record is not an object")
@@ -203,7 +252,7 @@ class Service:
                 fleet = self.make_fleet(validate.reset(rec["body"]))
                 idem = {}
                 continue
-            if kind == "floor" and fleet is not None and stage == FORMAT_VERSION:
+            if kind == "floor" and fleet is not None and stage >= 3:
                 fleet.history_floor = fleet.day      # what came before is not itself readable
                 continue
             if kind not in ("op", "idem") or fleet is None:
@@ -226,12 +275,17 @@ class Service:
                 if stage < 2 and (name in ("yank", "freeze") or '"ecosystem"' in dumps(req)
                                   or '"ecosystem"' in dumps(resp)):
                     raise ValueError("a stage-1 service writes no such record")
-                args = validator(req)
-                if strict and args["day"] < fleet.day:
+                if here < 4 and (name in STAGE_4_PATHS
+                                  or (isinstance(req, dict) and "since" in req)
+                                  or _has_key(resp, STAGE_4_FIELDS)):
+                    raise ValueError("an earlier service writes no such record")
+                args = self._args(name, ids, req, fleet)
+                if strict and args["day"] < _oldest_day(fleet, name, here):
                     raise ValueError("a record's day is stale")
                 result = call(fleet, ids, args, rec.get("upgrades"))
-                if strict and dumps(_without_ecosystem(result)) != \
-                        dumps(_without_ecosystem(resp)):
+                later = LATER_FIELDS + (STAGE_4_FIELDS if here < 4 else ())
+                if strict and dumps(_without_ecosystem(result, later)) != \
+                        dumps(_without_ecosystem(resp, later)):
                     raise ValueError("a record's response is not what its request gives")
                 if status != want:
                     raise ValueError("a record's status does not fit its operation")
@@ -241,6 +295,15 @@ class Service:
                 raise ValueError("a refusal record is malformed")
             idem[(tuple(who), key)] = (path, _canonical(req), status, dumps(resp).encode())
         return fleet, idem
+
+    @staticmethod
+    def _args(name, ids, body, fleet):
+        """The checked arguments of an operation. An amendment's versions are written in the
+        ecosystem of the advisory it amends."""
+        validator = OPS[name][0]
+        if name == "amendment":
+            return validator(body, fleet.advisory(ids["advisory_id"])["advisory"]["ecosystem"])
+        return validator(body)
 
     def _recover(self) -> None:
         """Drop whatever the memory holds beyond the journal."""
@@ -306,15 +369,16 @@ class Service:
         flat = {}
         for key, values in asked.items():
             if len(values) > 1 and key in ("deployment_id", "limit", "after", "ecosystem",
-                                           "as_of"):
+                                           "as_of", "known"):
                 validate.fail(f"{key} is given twice")
             flat[key] = values[0]
         if name == "get_deployment":
             return fleet.deployment(ids["deployment_id"], as_of=validate.as_of_query(
                 flat, fleet.history_floor, fleet.day))
         if name == "summary":
-            return fleet.summary(as_of=validate.as_of_query(
-                flat, fleet.history_floor, fleet.day))
+            as_of = validate.as_of_query(flat, fleet.history_floor, fleet.day)
+            return fleet.summary(as_of=as_of, known=validate.known_query(
+                flat, as_of, fleet.history_floor, fleet.day))
         deployment_id = flat.get("deployment_id")
         if deployment_id is not None:
             self._own_deployment(deployment_id, role, team)
@@ -322,7 +386,7 @@ class Service:
         return fleet.exposures(team_id=team if role == "team" else None,
                                deployment_id=deployment_id, ecosystem=args["ecosystem"],
                                limit=args["limit"], after=args["after"],
-                               as_of=args["as_of"])
+                               as_of=args["as_of"], known=args["known"])
 
     # -- mutations ---------------------------------------------------------------------------
 
@@ -339,12 +403,12 @@ class Service:
 
     def _mutation(self, name, ids, path, headers, raw, who):
         body = self._json(raw)
-        validator, success, call = OPS[name]
-        args = validator(body)
+        success, call = OPS[name][1:]
+        args = self._args(name, ids, body, self.fleet)
         key = headers.get("idempotency-key")
         if key is None or not 1 <= len(key) <= KEY_MAX:
             validate.fail(f"Idempotency-Key must be 1 to {KEY_MAX} characters")
-        if name == "freeze":
+        if name in ("freeze", "acceptance"):
             self._own_deployment(args["deployment_id"], who[0], who[1])
         scope = (who[0], who[1])
         fingerprint = _canonical(body)
@@ -356,7 +420,7 @@ class Service:
             return before[2], before[3]
         fleet = self.fleet
         record = {"t": "idem", "who": list(who), "key": key, "path": path, "req": body}
-        if args["day"] < fleet.day:
+        if args["day"] < _oldest_day(fleet, name):
             return self._refuse(record, scope, fingerprint, 409, "stale_time",
                                 "day is lower than the highest accepted day")
         try:
@@ -422,7 +486,7 @@ class Service:
             if document["version"] < 3 and any(
                     isinstance(r, dict) and r.get("t") == "floor" for r in document["records"]):
                 raise ValueError("an earlier service writes no such record")
-            if document["version"] < 3:
+            if document["version"] < FORMAT_VERSION:
                 fleet, idem = self._replay(lines, strict=True, stage=document["version"])
                 lines = lines + [dumps({"t": "floor"})]     # nothing before this is readable
                 fleet.history_floor = fleet.day

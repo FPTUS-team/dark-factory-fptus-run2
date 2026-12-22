@@ -171,8 +171,49 @@ def advisory(body) -> dict:
 
 
 def exploited(body) -> dict:
+    """The flag: `day`, and optionally `since`, the day the exploitation began (0 to `day`)."""
+    _object(body, ("day",), ("since",))
+    day = _day(body)
+    since = body.get("since")
+    if "since" in body and (not is_int(since) or not 0 <= since <= day):
+        fail("since is an integer from 0 to day")
+    return {"day": day, "since": since}
+
+
+def amendment(body, ecosystem: str) -> dict:
+    """New `ranges` and/or a new `severity` from `day` on; `ecosystem` is the advisory's, which
+    decides how its versions are written."""
+    _object(body, ("day",), ("ranges", "severity"))
+    if "ranges" not in body and "severity" not in body:
+        fail("an amendment carries ranges or severity")
+    ranges = None
+    if "ranges" in body:
+        listed = body["ranges"]
+        if not isinstance(listed, list) or not 1 <= len(listed) <= MAX_RANGES:
+            fail(f"ranges holds 1 to {MAX_RANGES} ranges")
+        ranges = [_range(ecosystem, one) for one in listed]
+    severity = _int_between(body, "severity", 0, 100) if "severity" in body else None
+    return {"day": _day(body), "ranges": ranges, "severity": severity}
+
+
+def withdrawal(body) -> dict:
     _object(body, ("day",))
     return {"day": _day(body)}
+
+
+def acceptance(body) -> dict:
+    """A team (or operations) accepts the risk of an exposure until `until`."""
+    _object(body, ("deployment_id", "advisory_id", "until", "day"))
+    if not is_id(body["deployment_id"]):
+        fail("deployment_id is not a valid id")
+    if not is_id(body["advisory_id"]):
+        fail("advisory_id is not a valid id")
+    day = _day(body)
+    until = body["until"]
+    if not is_int(until) or until < day:
+        fail("until is a day, at least day")
+    return {"deployment_id": body["deployment_id"], "advisory_id": body["advisory_id"],
+            "until": until, "day": day}
 
 
 def scan(body) -> dict:
@@ -280,6 +321,18 @@ def as_of_query(query: dict[str, str], floor: int, today: int):
     return int(text)
 
 
+def known_query(query: dict[str, str], as_of, floor: int, today: int):
+    """The `known` of a read: a decimal day from `as_of` (which must be given) up to `today`, and
+    not below the history `floor`, or None when absent. Checked after `as_of`."""
+    if "known" not in query:
+        return None
+    text = query["known"]
+    if as_of is None or not re.fullmatch(r"0|[1-9][0-9]{0,17}", text) \
+            or not max(as_of, floor) <= int(text) <= today:
+        fail(f"known is a day from as_of up to {today}, given with as_of")
+    return int(text)
+
+
 def exposure_query(query: dict[str, str], floor: int = 0, today: int = 0) -> dict:
     """`limit`, `after` and `ecosystem` of a listing; `deployment_id` is checked by the caller
     against the fleet. Returns {"limit", "after": (deployment_id, advisory_id) | None,
@@ -301,5 +354,6 @@ def exposure_query(query: dict[str, str], floor: int = 0, today: int = 0) -> dic
         if len(parts) != 2 or not is_id(parts[0]) or not is_id(parts[1]):
             fail("after is <deployment_id>/<advisory_id>")
         after = (parts[0], parts[1])
-    return {"limit": limit, "after": after, "ecosystem": ecosystem,
-            "as_of": as_of_query(query, floor, today)}
+    as_of = as_of_query(query, floor, today)
+    return {"limit": limit, "after": after, "ecosystem": ecosystem, "as_of": as_of,
+            "known": known_query(query, as_of, floor, today)}

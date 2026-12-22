@@ -161,7 +161,7 @@ def test_an_edited_or_forged_document_is_422_and_changes_nothing(tmp_path):
 
     bad = [edited(lambda d: d.update(zzz=1)), missing("format"), missing("version"),
            missing("day"), missing("records"), missing("checksum"),
-           edited(lambda d: d.update(version=4)), edited(lambda d: d.update(version=1)),
+           edited(lambda d: d.update(version=5)), edited(lambda d: d.update(version=1)),
            edited(lambda d: d.update(version=2)), edited(lambda d: d.update(version="3")),
            edited(lambda d: d.update(day=d["day"] + 1)),
            edited(lambda d: d.update(day=str(d["day"]))),

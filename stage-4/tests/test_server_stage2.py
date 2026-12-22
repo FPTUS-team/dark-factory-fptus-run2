@@ -362,7 +362,7 @@ def test_a_stage1_export_made_durable_survives_a_restart(old, tmp_path):
     assert (api.get("/summary", OPS), api.get("/exposures", OPS)) == before
     # and a stage-2 export of that state imports again, with its checksum
     _, again = api.call("GET", "/_test/export")
-    assert again["version"] == 3
+    assert again["version"] == 4
     other = Api(tmp_path / "again")
     assert other.call("POST", "/_test/import", again)[0] == 204
     assert other.get("/summary", OPS) == before[0]
