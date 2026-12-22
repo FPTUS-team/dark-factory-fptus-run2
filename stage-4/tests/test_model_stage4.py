@@ -288,3 +288,21 @@ def test_a_snapshot_keeps_everything_stage_4_adds():
             assert again.summary(as_of=as_of, known=known) == f.summary(as_of=as_of, known=known)
     assert rows(again) == rows(f) and again.advisory("A1") == f.advisory("A1")
     assert again.advisory("B")["advisory"]["withdrawn_day"] == 8
+
+
+def test_plans_made_lists_the_plans_and_survives_a_snapshot():
+    f = exposed(libz_fleet())
+    assert f.plans_made() == {}
+    f.plan(1, 2)
+    f.plan(3, 1)
+    made = f.plans_made()
+    assert sorted(made) == [1, 3]
+    assert set(made[1]) == {"upgrades"}
+    assert all(set(u) == {"deployment_id", "ecosystem", "package", "version"}
+               for p in made.values() for u in p["upgrades"])
+    size = len(made[1]["upgrades"])
+    assert size > 0
+    made[1]["upgrades"].clear()                            # a copy
+    assert len(f.plans_made()[1]["upgrades"]) == size
+    again = Fleet.restore(f.snapshot())
+    assert again.plans_made() == f.plans_made()
