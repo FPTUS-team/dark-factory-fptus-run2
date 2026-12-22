@@ -6,7 +6,8 @@
 
 `mandates/` holds each seat's standing instructions. `stage-1/` to `stage-4/` are written by
 the seats during the submitted run. `FACTORY.md`, `room.json` and `usage.json` are added when
-the run ends.
+the run ends. `FACTORY.md` describes the factory itself: its seats, how a stage runs, what it
+cost and how it catches bad work.
 
 ## The service
 
@@ -112,3 +113,23 @@ export sets the history floor to its last day. The dashboard shows `via` beside 
 (`stage-3/docs/dashboard/`). Closed and frozen at `3d1529f` (verifier: whole suite passed, harness isolated claims stage 3, stress run without a failure, quarters 1 to 3 over HTTP). `stage-3/tools/` has `stress.py` (full-volume load test over HTTP),
 `measure.py` (quarter loss) and `profile_plans.py` (profile of `POST /plans` on the stress world).
 Harness: `--stage 3` claims stage 3 (the stage 4 suite fails, as expected).
+
+## Stage 4: revisions, late scans and accepted risk (`stage-4/`, in progress)
+
+The feed can amend an advisory's ranges or severity (`POST /advisories/{id}/amendments`) or
+withdraw it (`/withdrawal`); an exploit flag may say since which day (`since`). A scan may arrive
+up to 14 days late and rewrites only the days up to the next scan. Exposures are now worked out
+by moment, so `GET /exposures` and `GET /summary` accept `known` with `as_of`: day `as_of` as
+the service knew it at the end of day `known`. A team (for its own deployments) or operations
+accepts the risk of an exposure until a day (`POST /acceptances`): it weighs 0, is not overdue and
+shows `accepted_until`. Advisory records carry `amended_day` and `withdrawn_day`. Exports are
+version 4; `/_test/import` takes stage-1, stage-2, stage-3 and stage-4 exports (an older export
+fixes the history floor at its last day). The dashboard shows "accepted until N" rows, what the
+advisories say now (amended, withdrawn, exploited since) and has a "Read an earlier day" panel
+(`stage-4/docs/dashboard/`).
+
+Accepted so far: the server, validation, journal, imports and dashboard (verifier, at `0aa32df`),
+with the model and planner items of the stage still open. Build, run and test it as above with
+`stage-4` for N (`docker build -t exposure-stage-4 .` in `stage-4/`; `PORT=8101 DATA_DIR=./data
+python -m app`; `python -m pytest tests -q`; `harness run ... --stage 4`, isolated mode for the
+final check). This section is closed when stage 4 closes.
