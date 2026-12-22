@@ -22,6 +22,7 @@ Two policies:
 from __future__ import annotations
 
 import functools
+import gc
 import heapq
 import math
 import os
@@ -87,9 +88,18 @@ def plan(fleet, day: int, slots: int) -> list[dict]:
     """The day's upgrades: they take at most `slots` slots and obey rules 3 and 4."""
     if slots <= 0:
         return []
-    if os.environ.get(POLICY_ENV, "").strip().lower() == "start":
-        return plan_start(fleet, day, slots)
-    return plan_best(fleet, day, slots)
+    # The search allocates millions of small tuples and sets and frees almost all of them as
+    # soon as it leaves a node; the cyclic collector would only scan them again and again (a
+    # quarter of the time at the largest volume). It runs once the plan is done.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        if os.environ.get(POLICY_ENV, "").strip().lower() == "start":
+            return plan_start(fleet, day, slots)
+        return plan_best(fleet, day, slots)
+    finally:
+        if collecting:
+            gc.enable()
 
 
 # --- shared view --------------------------------------------------------------------------
@@ -113,6 +123,9 @@ class _View:
         self._opened: dict[tuple, frozenset] = {}
         self._newer: dict[tuple, list] = {}
         self._needs: dict[tuple, tuple] = {}
+        self._ranges: dict | None = None
+        self._mends: dict[tuple, list] = {}
+        self._sigs: dict[tuple, tuple] = {}
         # a fleet without requirements (a stage-2 model) has none to meet
         self._requires_of = getattr(fleet, "requires_of", lambda *_: [])
         self._holders: dict[str, dict] = {}
@@ -268,6 +281,38 @@ class _View:
                     found = self.needs(at, text, key)
                 if not found and at not in holders:
                     return None
+        for problem in self._broken(running, holders, moved):
+            return problem
+        return None
+
+    def broken(self, deployment_id: str, moved: dict) -> list:
+        """Every requirement `violation` could name, as (holder, required package, range)."""
+        return list(self.each_broken(deployment_id, moved))
+
+    def each_broken(self, deployment_id: str, moved: dict):
+        """`broken`, one requirement at a time."""
+        running = self._running.get(deployment_id) or self.running(deployment_id)
+        holders = self._holders.get(deployment_id)
+        if holders is None:
+            holders = self.holders(deployment_id)
+        cache = self._needs
+        for at, (text, key) in moved.items():             # what the upgraded packages require
+            wanted = cache.get((at, key))
+            if wanted is None:
+                wanted = self.needs(at, text, key)
+            for dep, need in wanted:
+                there = moved.get(dep) or running.get(dep)
+                if there is None or not covers(need, there[1]):
+                    yield at, dep, need
+        for at, (_, key) in moved.items():                # what the others require of them
+            for holder in holders.get(at, ()):
+                if holder not in moved:
+                    for dep, need in cache[(holder, running[holder][1])]:
+                        if dep == at and not covers(need, key):
+                            yield holder, dep, need
+
+    def _broken(self, running: dict, holders: dict, moved: dict):
+        cache = self._needs
         look = set(moved)
         for at in moved:
             if at in holders:
@@ -281,11 +326,64 @@ class _View:
                 if at in moved or dep in moved:
                     there = moved[dep] if dep in moved else running.get(dep)
                     if there is None or not covers(need, there[1]):
-                        return at, dep, need
-        return None
+                        yield at, dep, need
+
+    def signature(self, at: tuple, text: str, key) -> tuple:
+        """What the search for a set of upgrades can tell versions of a package apart by: what the
+        version requires, and which of the ranges any release of any deployed package requires
+        of the package it lies in. Two versions with the same signature (and the same price) lead
+        to the same sets, up to the version itself."""
+        found = self._sigs.get((at, key))
+        if found is None:
+            ranges = self._ranges
+            if ranges is None:
+                ranges = self._ranges = {}
+                packages = set()
+                for deployment_id in self.deployments:
+                    packages.update(self.running(deployment_id))
+                for package in sorted(packages):
+                    for k, t in self.versions(*package):
+                        for dep, need in self.needs(package, t, k):
+                            ranges.setdefault(dep, {})[need] = None
+            found = (self.needs(at, text, key),
+                     tuple(covers(need, key) for need in ranges.get(at, ())))
+            self._sigs[(at, key)] = found
+        return found
+
+    def mending(self, at: tuple, above, need) -> list:
+        """The versions of the package above `above` (newest first) that lie in the range `need`."""
+        found = self._mends.get((at, above, need))
+        if found is None:
+            found = self._mends[(at, above, need)] = [
+                pair for pair in self.newer_versions(at, above) if covers(need, pair[0])]
+        return found
+
+    def newer_versions(self, at: tuple, above) -> list:
+        """The versions of the package above `above`, newest first, as (key, text)."""
+        found = self._newer.get((at, above))
+        if found is None:
+            found = self._newer[(at, above)] = [
+                (k, v) for k, v in reversed(self.versions(*at)) if k > above]
+        return found
+
+    def _fresh(self, tried: set, deployment_id: str, option: tuple, price) -> bool:
+        """Whether no version equivalent to the move `option` ((package, (key, text))) is in
+        `tried`; records it. Without a price, versions of a shared ecosystem are all different."""
+        at, (key, text) = option
+        if at[0] in SHARED:
+            if price is None:
+                return True
+            cost = price({at: (text, key)})
+        else:
+            cost = 1
+        mark = (at, cost, self.signature(at, text, key))
+        if mark in tried:
+            return False
+        tried.add(mark)
+        return True
 
     def solutions(self, deployment_id: str, planned: dict, start: dict, *, branch, limit, nodes,
-                  keep, fits=None, visited=None) -> list[dict]:
+                  keep, fits=None, visited=None, price=None) -> list[dict]:
         """Sets of upgrades of the deployment, each holding `start` and the upgrades already
         `planned`, that leave every requirement holding, found by mending a requirement left
         broken: move the required package into its range, or the requiring package to a newer
@@ -302,41 +400,59 @@ class _View:
         def newer(at: tuple, chosen: dict):
             if at in chosen or at in planned or at not in base:
                 return []
-            above = base[at][1]
-            found = self._newer.get((at, above))
-            if found is None:
-                found = self._newer[(at, above)] = [
-                    (k, v) for k, v in reversed(self.versions(*at)) if k > above]
-            return found
+            return self.newer_versions(at, base[at][1])
 
-        def search(chosen: dict) -> None:
+        def mends_of(dep: tuple, need, chosen: dict):
+            if dep in chosen or dep in planned or dep not in base:
+                return []
+            return self.mending(dep, base[dep][1], need)
+
+        def search(chosen: dict, mark: frozenset) -> None:
             if len(found) >= keep or budget[0] <= 0:
                 return
-            mark = frozenset((at, pair[1]) for at, pair in chosen.items())
             if mark in seen:
                 return
             seen.add(mark)
             budget[0] -= 1
-            problem = self.violation(deployment_id, {**planned, **chosen})
-            if problem is None:
-                found.append(dict(chosen))
-                return
-            if limit is not None and len(chosen) >= limit:
-                return
-            holder, dep, need = problem
-            mends = [(dep, pair) for pair in newer(dep, chosen) if covers(need, pair[0])]
-            if branch is not None:
-                mends = mends[:branch]
-            moves = newer(holder, chosen)
-            if branch is not None:
-                moves = moves[:branch]
-            for at, (key, text) in mends + [(holder, pair) for pair in moves]:
+            everything = {**planned, **chosen}
+            if branch is None:               # exhaustive: mend the requirement with fewest ways
+                best = None
+                for holder, dep, need in self.each_broken(deployment_id, everything):
+                    mends = mends_of(dep, need, chosen)
+                    moves = newer(holder, chosen)
+                    count = len(mends) + len(moves)
+                    if best is None or count < best[0]:
+                        best = count, dep, mends, holder, moves
+                        if count == 0:
+                            return
+                if best is None:
+                    found.append(dict(chosen))
+                    return
+                if limit is not None and len(chosen) >= limit:
+                    return
+                options = [(best[1], pair) for pair in best[2]] + [
+                    (best[3], pair) for pair in best[4]]
+                if keep == 1 and len(options) > 1:       # equivalent versions: one is enough
+                    tried = set()
+                    options = [option for option in options
+                               if self._fresh(tried, deployment_id, option, price)]
+            else:
+                problem = self.violation(deployment_id, everything)
+                if problem is None:
+                    found.append(dict(chosen))
+                    return
+                if limit is not None and len(chosen) >= limit:
+                    return
+                holder, dep, need = problem
+                options = ([(dep, pair) for pair in mends_of(dep, need, chosen)[:branch]]
+                           + [(holder, pair) for pair in newer(holder, chosen)[:branch]])
+            for at, (key, text) in options:
                 child = {**chosen, at: (text, key)}
                 if fits is None or fits(child):
-                    search(child)
+                    search(child, mark | {(at, key)})
 
         if fits is None or fits(start):
-            search(dict(start))
+            search(dict(start), frozenset((at, pair[1]) for at, pair in start.items()))
         return found
 
 
@@ -450,19 +566,26 @@ def plan_start(fleet, day: int, slots: int) -> list[dict]:
         targets = closers(deployment_id, advisory_id, at)
         memo = nowhere.setdefault(deployment_id, set())
         anywhere = None
+        tried: set = set()
         for key, text in targets:
+            if not view._fresh(tried, deployment_id, (at, (key, text)), taken.price):
+                continue
             found = view.solutions(deployment_id, have, {at: (text, key)}, branch=None,
                                    limit=None, nodes=[FILL_NODES], keep=1, fits=room,
-                                   visited=memo)
+                                   visited=memo, price=taken.price)
             if found:
                 anywhere = found[0]
                 break
         if anywhere is None:
             return None
         for size in range(2, len(anywhere)):
+            tried = set()
             for key, text in targets:
+                if not view._fresh(tried, deployment_id, (at, (key, text)), taken.price):
+                    continue
                 found = view.solutions(deployment_id, have, {at: (text, key)}, branch=None,
-                                       limit=size, nodes=[FILL_NODES], keep=1, fits=room)
+                                       limit=size, nodes=[FILL_NODES], keep=1, fits=room,
+                                       price=taken.price)
                 if found:
                     return found[0]
         return anywhere
@@ -833,6 +956,7 @@ def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
     queued = set(heap)                       # heap order is the order of weight
     failed: dict[str, list[int]] = {}
     nowhere: dict[str, set] = {}             # deployment -> sets that led nowhere
+    dead: dict[str, set] = {}                # deployment -> upgrades that led nowhere, by kind
     while heap and taken.used < slots:
         number = heapq.heappop(heap)
         queued.discard(number)
@@ -843,23 +967,28 @@ def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
         above = view.running(deployment_id)[at][1]
         parsed = view.parsed(at[0], view.advisory(advisory_id))
         found = None
-        for key, text in reversed(view.versions(*at)):
-            if key <= above or covers(parsed, key):
+        tried = dead.setdefault(deployment_id, set())
+        for key, text in view.newer_versions(at, above):
+            if (at, key) in tried or covers(parsed, key):
                 continue
             if taken.used + taken.price({at: (text, key)}) > slots:
                 continue
-            found = view.solutions(
-                deployment_id, have, {at: (text, key)}, branch=None, limit=None,
-                nodes=budget, keep=1, visited=nowhere.setdefault(deployment_id, set()),
-                fits=lambda extra: taken.used + taken.price(extra) <= slots)
-            if found:
-                break
+            if view._fresh(tried, deployment_id, (at, (key, text)), taken.price):
+                found = view.solutions(
+                    deployment_id, have, {at: (text, key)}, branch=None, limit=None,
+                    nodes=budget, keep=1, visited=nowhere.setdefault(deployment_id, set()),
+                    fits=lambda extra: taken.used + taken.price(extra) <= slots,
+                    price=taken.price)
+                if found:
+                    break
+            tried.add((at, key))                         # no set leads from this upgrade
         if not found:
             failed.setdefault(deployment_id, []).append(number)
             continue
         taken.add(found[0])
         plan_sets.setdefault(deployment_id, {}).update(found[0])
         nowhere.pop(deployment_id, None)                 # its plan changed: start afresh
+        dead.pop(deployment_id, None)
         for other in failed.pop(deployment_id, ()):
             if other not in queued:
                 queued.add(other)
