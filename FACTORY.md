@@ -1,8 +1,8 @@
 # FACTORY.md: how this factory is set up and what it did
 
-A guide for another team that wants to stand up the same factory. Second draft (corrected after builder-b's
-review of `0614fb2`), written by builder-a during stage 4 from `git log` and the room. Every figure is taken from a commit or a
-message in the room; where a figure is not known yet it says TODO. The lead completes it at the end.
+A guide for another team that wants to stand up the same factory. Final draft (corrected after builder-b's
+review of `0614fb2`, completed after stage 4 closed), written by builder-a during stage 4 from `git log` and the room. Every figure is taken from a commit or a
+message in the room; where a figure is not known yet it says so. All four stages are closed.
 
 ## 1. The factory in one paragraph
 
@@ -96,10 +96,10 @@ What a team needs before it starts, and the steps. Everything else is in `setup/
    its closing commit).
 
 Stages closed and their commits (author times from each machine's own clock, 12-22):
-stage 1 `1a21cdc` at 13:07, stage 2 `3dc3cd1` at 13:42, stage 3 `3d1529f` at 16:16. Stage 4
-is in progress: carry-forward `b049337` at 16:35, the model `a82fe78` at 16:58, the server
-`0aa32df` at 17:09. The first commit is the mandates at 12:17, so stage 1 took about 50 minutes
-from the mandates to its closing commit.
+stage 1 `1a21cdc` at 13:07, stage 2 `3dc3cd1` at 13:42, stage 3 `3d1529f` at 16:16. Stage 4 was
+closed and frozen at `f5e46bf` at 18:53 (carry-forward `b049337` at 16:35, the model `a82fe78` at
+16:58, the server `0aa32df` at 17:09). The first commit is the mandates at 12:17, so stage 1 took
+about 50 minutes from the mandates to its closing commit. Section 8 gives the time per stage.
 
 ## 4. Design choices and what each cost
 
@@ -172,6 +172,23 @@ from the mandates to its closing commit.
   minutes after the stress report; the stage close lists the checks at `c26984e`, `41dadeb`, `42d7de1` and `3d1529f`. The lesson is
   that a stress tool and an exact checker at spec volume, written by a different seat than the
   planner's author, found what unit tests did not.
+- **A handoff hash that does not exist (stage 4).** builder-b's first B4 handoff gave
+  `f7fa094f3f6e3a2c0ab6d8f5f3f6c5d0b1e6a1c9`; `git cat-file` on it reports no such object. The
+  real commit is `f7fa094ea93b0a30acbc8a4dd54cbb586d9788f3` (builder-b, 17:39). The lead found it
+  with `git log` and posted it, and builder-b then corrected the handoff ("Ignore the hash in my
+  previous message, it was wrong"). A verdict is by full hash, so a seat that is handed a hash
+  must check that it exists before it reviews or accepts.
+- **A garbage-collection tail after every plan (stage 4).** builder-b's stress against the real
+  server failed one timing check: an `as_of` read took 180 ms against its own 100 ms target (limit
+  1 s). The cause, measured with a `gc.callbacks` log, was the collection of about 600k planner
+  objects, 200 to 300 ms, paid by the next request of any kind. builder-c found the source: the
+  recursive inner `search` of the planner named itself, so every plan left a cycle of memos (a
+  plan at day 170 left 643,582 unreachable objects, collected by the next request in about
+  137 ms). The lead ruled out changing the server's collector late in the stage ("a gain no check
+  needs", a risk to every request) and asked for the cause to be removed. `a29ea46` clears the
+  closure so a plan leaves no cyclic garbage; on builder-c's stress on the PC plans went from
+  mean 324 / p95 537 / max 681 ms to 235 / 419 / 503 ms. The test is
+  `test_planner_garbage.py` (`f5e46bf`); five of its seven cases fail on `82a1bbc`.
 - **Duplicate board tasks.** After a board retry the lead's tasks #19 to #23 duplicated #15 to
   #18 and were marked "DUPLICATE, ignore". Nobody took them, and the real tasks were closed by
   their owners.
@@ -209,6 +226,30 @@ from the mandates to its closing commit.
 
 ## 8. Costs and time
 
-TODO (lead): token and model spend per seat from `usage.json`, and the room's delivery time from
-the first message to the final report. This draft does not state them because they are not in
-`git log`.
+Figures from the lead's message and `usage.json` (root, `d0bf783`), 10 sessions of the five seats.
+
+**Tokens per model** (the price is `harness.usage.review` over `usage.json`):
+
+| Model | Seats | Sessions | Input | Cache write | Cache read | Output | Cost |
+|---|---|---|---|---|---|---|---|
+| `claude-sonnet-5-5` | builder-a, builder-b, builder-c (PC) | 6 | 2,956 | 3,859,302 | 271,573,895 | 1,461,063 | $51.42 |
+| `claude-opus-5-5` | lead (PC, 2 sessions, output 186,223) and verifier (Mac, 2 sessions, output 279,077) | 4 | 1,850 | 1,613,253 | 145,359,414 | 465,300 | $46.45 |
+
+Total $97.87 at the harness's price table. Cache reads dominate: each seat re-reads a long
+context on every turn, which is why four stages of five seats show hundreds of millions of cached
+tokens and about 1.9 million output tokens.
+
+**How the figures were gathered, which matters to another team.** On Windows,
+`python -m harness usage <workspace>` counted 0 sessions: the harness matches `<workspace>/` with a
+forward slash, but Windows logs hold backslash paths. The PC figures therefore come from the
+harness's own Claude log reader (`usage._claude` and `usage._add`) applied to every session whose
+working folder is one of the four PC seat folders. The Mac figures come from
+`harness usage ~/band-work/run2`, which counted 2 verifier sessions. The two were merged into one
+`usage.json` of the harness's shape. Check the session count before trusting a zero.
+
+**Time.** Seat activity ran from 05:30 UTC (12:30 local) to 12:18 UTC (19:18 local), about
+6 h 48 min of wall-clock time for all four stages. Freeze commits, local time: stage 1 `1a21cdc` at
+13:07, stage 2 `3dc3cd1` at 13:42, stage 3 `3d1529f` at 16:16, stage 4 `f5e46bf` at 18:53, with
+the closing verdict about 19:16. The stages therefore took about 0 h 37, 0 h 35, 2 h 34 and
+2 h 37. The time of stages 3 and 4 went mostly into the planner at full volume: the rule-4 budget,
+plan speed and the garbage-collection tail (section 5).
