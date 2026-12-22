@@ -83,6 +83,9 @@ class Ledger:
             assert again.same() == first, (method, path, body, first, again)
 
 
+ADVISORIES = ("A1", "A2", "A3", "A4", "A11", "A12", "A13", "A14")
+
+
 def observe_all(api):
     """Everything readable."""
     seen = {"summary": api.summary()}
@@ -97,9 +100,12 @@ def observe_all(api):
     seen["exposures"] = rows
     seen["deployments"] = [api.get(OPS, f"/deployments/{d}").body for d in ("d1", "d2", "d3")]
     seen["advisories"] = [api.get(OPS, f"/advisories/{a}").status
-                          for a in ("A1", "A2", "A3", "A4")]
+                          for a in ADVISORIES]
     seen["advisory_bodies"] = [api.get(OPS, f"/advisories/{a}").body
-                               for a in ("A1", "A2", "A3", "A4")]
+                               for a in ADVISORIES]
+    seen["by_ecosystem"] = {eco: expect(api.get(OPS, "/exposures", params={"ecosystem": eco}),
+                                        200).body["exposures"]
+                            for eco in ("plain", "wren", "heron", "crane")}
     return seen
 
 
@@ -129,7 +135,31 @@ def phase(ledger, n):
     new = f"feed-token-{n}"
     f.send("ops", "POST", "/tokens", {"role": "feed", "token": new, "day": 10 * n + 7}, 200)
     f.tokens["feed"] = new
-    f.send("ops", "POST", "/plans", {"day": 10 * n + 6, "slots": 1}, 409)       # already planned
+    # stage 2: another ecosystem, a yank, a freeze, a plan that shares a slot
+    old, newer = f"{2 * n + 1}.0", f"{2 * n + 2}.0"
+    for v in (old, newer):
+        f.send("feed", "POST", "/releases", {"ecosystem": "heron", "package": "libz",
+                                             "version": v, "day": 10 * n + 8}, 201)
+    f.send("feed", "POST", "/advisories", dict(
+        ADV, advisory_id=f"A{n + 11}", ecosystem="heron", package="libz", severity=70 + n,
+        day=10 * n + 8, ranges=[{"introduced": None, "fixed": newer}]), 201)
+    f.send("scanner", "POST", "/deployments/d1/scans", {"day": 10 * n + 9, "packages": [
+        {"package": "libz", "version": "1.0.0"},
+        {"ecosystem": "heron", "package": "libz", "version": old}]}, 200)
+    f.send("scanner", "POST", "/deployments/d3/scans", {"day": 10 * n + 9, "packages": [
+        {"ecosystem": "heron", "package": "libz", "version": old}]}, 200)
+    f.send("feed", "POST", "/yanks", {"ecosystem": "heron", "package": "libz", "version": newer,
+                                      "day": 10 * n + 9}, 200)
+    f.send("feed", "POST", "/yanks", {"ecosystem": "heron", "package": "libz", "version": newer,
+                                      "day": 10 * n + 9}, 409)
+    f.send("feed", "POST", "/yanks", {"package": "libz", "version": "9.9.9", "day": 10 * n + 9},
+           409)
+    f.send("ops", "POST", "/freezes", {"deployment_id": "d2", "from": 10 * n + 10,
+                                       "until": 10 * n + 12, "day": 10 * n + 9}, 201)
+    f.send("ops", "POST", "/freezes", {"deployment_id": "d1", "from": 10 * n + 9,
+                                       "until": 10 * n + 9, "day": 10 * n + 9}, 201)
+    f.send("ops", "POST", "/plans", {"day": 10 * n + 9, "slots": 2}, 201)
+    f.send("ops", "POST", "/plans", {"day": 10 * n + 6, "slots": 1}, 409)       # stale
 
 
 def test_everything_survives_a_kill(life):
@@ -148,6 +178,12 @@ def test_everything_survives_a_kill(life):
     expect(api.release("libz", "9.9.9", 100, token=FEED), 401)
     expect(api.release("libz", "9.9.9", 100, token="feed-token-2"), 401)
     expect(api.release("libz", "9.9.9", 100, token="feed-token-3"), 201)
+    # a yank and a freeze are still there
+    expect(api.yank("libz", "8.0", 100, ecosystem="heron", token="feed-token-3"), 409,
+           "already_yanked")
+    expect(api.release("libz", "8.0", 100, ecosystem="heron", token="feed-token-3"), 409,
+           "already_released")
+    expect(api.freeze("d2", 120, 121, 100), 201)
     # the highest day survived: an older day is stale after a restart
     api = life.restart()
     expect(api.release("libz", "9.9.8", 99, token="feed-token-3"), 409, "stale_time")

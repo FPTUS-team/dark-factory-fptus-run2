@@ -85,13 +85,13 @@ class Server:
         self.client = None
         self.log = None
 
-    def start(self, timeout: float = 60.0) -> float:
+    def start(self, timeout: float = 60.0, cwd=None) -> float:
         assert free(self.port), f"port {self.port} is already in use"
         env = {**os.environ, "PORT": str(self.port), "DATA_DIR": self.data_dir,
                "PYTHONUNBUFFERED": "1"}
         self.log = open(pathlib.Path(self.data_dir).parent / f"exposure-{self.port}.log", "ab")
         began = time.time()
-        self.proc = subprocess.Popen([sys.executable, "-m", "app"], cwd=STAGE, env=env,
+        self.proc = subprocess.Popen([sys.executable, "-m", "app"], cwd=cwd or STAGE, env=env,
                                      stdout=self.log, stderr=subprocess.STDOUT)
         self.client = httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=10.0)
         while time.time() - began < timeout:
@@ -164,22 +164,43 @@ class Api:
         assert r.status == 204, r
         return r
 
-    def release(self, package, version, day=0, **kw):
-        return self.post(kw.pop("token", FEED), "/releases",
-                         {"package": package, "version": version, "day": day}, **kw)
+    def release(self, package, version, day=0, ecosystem=None, **kw):
+        body = {"package": package, "version": version, "day": day}
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
+        return self.post(kw.pop("token", FEED), "/releases", body, **kw)
 
     def advisory(self, advisory_id="A1", package="libz", ranges=None, severity=75,
-                 likelihood=100, day=0, **kw):
+                 likelihood=100, day=0, ecosystem=None, **kw):
         body = {"advisory_id": advisory_id, "package": package,
                 "ranges": ranges if ranges is not None
                 else [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                 "severity": severity, "likelihood": likelihood, "day": day}
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
         return self.post(kw.pop("token", FEED), "/advisories", body, **kw)
 
     def scan(self, deployment, day, packages=None, **kw):
-        packages = [{"package": p, "version": v} for p, v in (packages or {}).items()]
+        """`packages` maps a package, or "ecosystem/package", to the version it runs."""
+        entries = []
+        for name, version in (packages or {}).items():
+            entry = {"package": name, "version": version}
+            if "/" in name:
+                entry["ecosystem"], entry["package"] = name.split("/")
+            entries.append(entry)
         return self.post(kw.pop("token", SCANNER), f"/deployments/{deployment}/scans",
-                         {"day": day, "packages": packages}, **kw)
+                         {"day": day, "packages": entries}, **kw)
+
+    def yank(self, package, version, day=0, ecosystem=None, **kw):
+        body = {"package": package, "version": version, "day": day}
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
+        return self.post(kw.pop("token", FEED), "/yanks", body, **kw)
+
+    def freeze(self, deployment_id, start, until, day=0, **kw):
+        return self.post(kw.pop("token", OPS), "/freezes",
+                         {"deployment_id": deployment_id, "from": start, "until": until,
+                          "day": day}, **kw)
 
     def change(self, deployment, day, **fields):
         key = fields.pop("key", AUTO)
@@ -302,6 +323,9 @@ ENDPOINTS = {   # name: (method, path, body, callers that are allowed)
     "changes": ("POST", "/deployments/d1/changes", {"day": 0, "criticality": 2}, {"ops"}),
     "exposures": ("GET", "/exposures", None, {"team", "ops"}),
     "plans": ("POST", "/plans", {"day": 0, "slots": 1}, {"ops"}),
+    "yanks": ("POST", "/yanks", {"package": "p", "version": "1.0.0", "day": 0}, {"feed"}),
+    "freezes": ("POST", "/freezes", {"deployment_id": "d1", "from": 1, "until": 2, "day": 0},
+                {"team", "ops"}),
     "summary": ("GET", "/summary", None, {"ops"}),
     "advisory": ("GET", "/advisories/A1", None, {"ops"}),
 }
@@ -568,6 +592,54 @@ INVALID["plan without day"] = ("/plans", OPS, {"slots": 1})
 INVALID["plan extra field"] = ("/plans", OPS, {"day": 1, "slots": 1, "x": 1})
 
 
+
+BAD_ECOSYSTEMS = ["pip", "", "Plain", "WREN", "plain ", "npm", 5, None, True, [], {"a": 1},
+                  ["plain"], "plain\n", "crane,wren"]
+YANK = {"package": "libz", "version": "1.0.0", "day": 0}
+FREEZE = {"deployment_id": "d1", "from": 1, "until": 2, "day": 0}
+for i, v in enumerate(BAD_ECOSYSTEMS):
+    INVALID[f"release ecosystem {i} {v!r}"] = ("/releases", FEED, bad(REL, ecosystem=v))
+    INVALID[f"advisory ecosystem {i} {v!r}"] = ("/advisories", FEED, bad(ADV, ecosystem=v))
+    INVALID[f"scan ecosystem {i} {v!r}"] = ("/deployments/d1/scans", SCANNER, bad(
+        SCAN, packages=[{"ecosystem": v, "package": "libz", "version": "1.0.0"}]))
+    INVALID[f"yank ecosystem {i} {v!r}"] = ("/yanks", FEED, bad(YANK, ecosystem=v))
+for i, v in enumerate(BAD_VERSIONS):
+    INVALID[f"yank version {i} {v!r}"] = ("/yanks", FEED, bad(YANK, version=v))
+for i, v in enumerate(BAD_NAMES):
+    INVALID[f"yank package {i} {v!r}"] = ("/yanks", FEED, bad(YANK, package=v))
+for i, v in enumerate(BAD_INTS_DAY):
+    INVALID[f"yank day {i} {v!r}"] = ("/yanks", FEED, bad(YANK, day=v))
+for name in ("package", "version", "day"):
+    INVALID[f"yank without {name}"] = ("/yanks", FEED, bad(YANK, **{name: KeyError}))
+INVALID["yank extra field"] = ("/yanks", FEED, bad(YANK, extra=1))
+for i, v in enumerate(BAD_IDS):
+    INVALID[f"freeze deployment {i} {v!r}"] = ("/freezes", OPS, bad(FREEZE, deployment_id=v))
+for key in ("from", "until", "day"):
+    INVALID[f"freeze without {key}"] = ("/freezes", OPS, bad(FREEZE, **{key: KeyError}))
+    for i, v in enumerate([-1, True, 1.5, 3.0, "1", None, [], {}]):
+        INVALID[f"freeze {key} {i} {v!r}"] = ("/freezes", OPS, bad(FREEZE, **{key: v}))
+INVALID["freeze without deployment_id"] = ("/freezes", OPS, bad(FREEZE, deployment_id=KeyError))
+INVALID["freeze extra field"] = ("/freezes", OPS, bad(FREEZE, extra=1))
+INVALID["freeze from before day"] = ("/freezes", OPS, {**FREEZE, "from": 4, "day": 5, "until": 9})
+INVALID["freeze until before from"] = ("/freezes", OPS, {**FREEZE, "from": 6, "until": 5})
+INVALID["freeze team extra"] = ("/freezes", T1, bad(FREEZE, team_id="t1"))
+INVALID["freeze by a team: from before day"] = ("/freezes", T1, {**FREEZE, "from": 0, "day": 3})
+INVALID["advisory range bounds one version two spellings"] = ("/advisories", FEED, bad(
+    ADV, ecosystem="heron", ranges=[{"introduced": "2.0", "fixed": "2.0.0"}]))
+INVALID["advisory range inverted in heron"] = ("/advisories", FEED, bad(
+    ADV, ecosystem="heron", ranges=[{"introduced": "1!0", "fixed": "9.0"}]))
+INVALID["advisory range inverted in wren"] = ("/advisories", FEED, bad(
+    ADV, ecosystem="wren", ranges=[{"introduced": "1.0.0", "fixed": "1.0.0-rc.1"}]))
+INVALID["advisory range equal in wren (build ignored)"] = ("/advisories", FEED, bad(
+    ADV, ecosystem="wren", ranges=[{"introduced": "1.0.0+a", "fixed": "1.0.0+b"}]))
+INVALID["advisory range equal in crane"] = ("/advisories", FEED, bad(
+    ADV, ecosystem="crane", ranges=[{"introduced": "1.0", "fixed": "0:1.0-0"}]))
+INVALID["advisory bound of another ecosystem"] = ("/advisories", FEED, bad(
+    ADV, ecosystem="heron", ranges=[{"introduced": "1.0.0-rc.1", "fixed": "2.0"}]))
+INVALID["release version of another ecosystem"] = ("/releases", FEED, bad(
+    REL, ecosystem="plain", version="1.0.0-rc.1"))
+
+
 @pytest.mark.parametrize("name", list(INVALID))
 def test_invalid_bodies_are_422_and_change_nothing(api, name):
     path, token, body = INVALID[name]
@@ -584,7 +656,8 @@ def test_invalid_bodies_are_422_and_change_nothing(api, name):
                                         ("/advisories/A1/exploited", FEED),
                                         ("/deployments/d1/scans", SCANNER),
                                         ("/deployments/d1/changes", OPS), ("/plans", OPS),
-                                        ("/tokens", OPS)])
+                                        ("/tokens", OPS), ("/yanks", FEED), ("/freezes", OPS),
+                                        ("/freezes", T1)])
 @pytest.mark.parametrize("raw", ["{", "", "[]", "null", "5", '"x"', "{'a': 1}", "{}"])
 def test_malformed_or_empty_bodies_are_422(api, path, token, raw):
     api.libz()
@@ -601,7 +674,8 @@ def test_valid_package_names(api, package):
                                      "0.10.0", "100.0.0"])
 def test_valid_versions(api, version):
     r = expect(api.release("libz", version), 201)
-    assert r.body == {"release": {"package": "libz", "version": version, "day": 0}}
+    assert r.body == {"release": {"ecosystem": "plain", "package": "libz", "version": version,
+                                  "day": 0}}
 
 
 @pytest.mark.parametrize("advisory_id", ["A", "a" * 64, "A.1:x_y-z", "1", "-", "."])
@@ -721,7 +795,7 @@ def test_the_body_check_comes_before_the_key_check(api):
 
 # --------------------------------------------------------------------------- retries (§12)
 KEYED = ["/releases", "/advisories", "/advisories/A1/exploited", "/deployments/d1/scans",
-         "/deployments/d1/changes", "/tokens", "/plans"]
+         "/deployments/d1/changes", "/tokens", "/plans", "/yanks", "/freezes"]
 
 
 def valid_for(path, i=0):
@@ -734,6 +808,8 @@ def valid_for(path, i=0):
         "/deployments/d1/changes": ("ops", {"day": 1, "criticality": 4 - i}),
         "/tokens": ("ops", {"team_id": "t2", "token": f"tok-{i}", "day": 1}),
         "/plans": ("ops", {"day": 1, "slots": 2 + i}),
+        "/yanks": ("feed", {"package": "libz", "version": ("1.0.0", "1.1.0")[i], "day": 1}),
+        "/freezes": ("ops", {"deployment_id": "d1", "from": 2 + i, "until": 5, "day": 1}),
     }[path]
 
 
@@ -810,9 +886,9 @@ def test_a_repeat_has_no_second_effect(api):
     api.scan("d1", 4, {"libz": "1.1.0"})
     again = api.scan("d1", 3, {"libz": "1.0.0"}, key="s1")        # an old scan, replayed
     assert again.status == 200 and again.body["deployment"]["packages"] == [
-        {"package": "libz", "version": "1.0.0"}]                   # first response, as it was
+        {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]                   # first response, as it was
     now = api.get(OPS, "/deployments/d1").body["deployment"]
-    assert now["packages"] == [{"package": "libz", "version": "1.1.0"}]
+    assert now["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.1.0"}]
     assert api.plan(5, 1, key="p1").status == 201
     assert api.plan(5, 1, key="p1").status == 201                 # not already_planned
     assert api.plan(5, 1, key="p2").code == "already_planned"
@@ -843,11 +919,12 @@ def test_keys_up_to_200_characters_work_everywhere(api):
 # ----------------------------------------------------------------------- responses
 def test_release_and_advisory_bodies(api):
     r = expect(api.release("libz", "1.2.0", 0), 201)
-    assert r.body == {"release": {"package": "libz", "version": "1.2.0", "day": 0}}
+    assert r.body == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0",
+                                  "day": 0}}
     expect(api.release("libz", "1.2.0", 4), 409, "already_released")
     a = expect(api.advisory(day=3), 201)
     assert a.body == {"advisory": {
-        "advisory_id": "A1", "package": "libz",
+        "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
         "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75,
         "likelihood": 100, "published_day": 3, "exploited_day": None}}
     expect(api.advisory(day=4), 409, "already_exists")
@@ -880,12 +957,14 @@ def test_deployment_record_and_scans(api):
     assert d == {"deployment": {"deployment_id": "d1", "team_id": "t1", "criticality": 3,
                                 "windows": [0], "packages": [], "last_scan_day": None}}
     r = expect(api.scan("d1", 4, {"libz": "1.0.0", "libq": "2.0.0", "aaa": "0.0.1"}), 200)
-    assert r.body["deployment"]["packages"] == [{"package": "aaa", "version": "0.0.1"},
-                                                {"package": "libq", "version": "2.0.0"},
-                                                {"package": "libz", "version": "1.0.0"}]
+    assert r.body["deployment"]["packages"] == [
+        {"ecosystem": "plain", "package": "aaa", "version": "0.0.1"},
+        {"ecosystem": "plain", "package": "libq", "version": "2.0.0"},
+        {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
     assert r.body["deployment"]["last_scan_day"] == 4
     r = expect(api.scan("d1", 5, {"libz": "1.1.0"}), 200)
-    assert r.body["deployment"]["packages"] == [{"package": "libz", "version": "1.1.0"}]
+    assert r.body["deployment"]["packages"] == [
+        {"ecosystem": "plain", "package": "libz", "version": "1.1.0"}]
     r = expect(api.scan("d1", 6, {}), 200)
     assert r.body["deployment"]["packages"] == [] and r.body["deployment"]["last_scan_day"] == 6
     expect(api.scan("zz", 6), 404)
@@ -917,7 +996,8 @@ def test_the_shipped_example(api):
     api.scan("d1", 0, {"libz": "1.0.0"})
     listed = expect(api.get(OPS, "/exposures"), 200).body
     assert listed == {"exposures": [{
-        "deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0",
+        "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
+        "version": "1.0.0",
         "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False}],
         "has_more": False}
 
@@ -1032,7 +1112,7 @@ def test_exposure_rows_carry_exactly_the_documented_fields(api):
     api.advisory()
     api.scan("d1", 0, {"libz": "1.0.0"})
     (e,) = api.exposures()
-    assert set(e) == {"deployment_id", "advisory_id", "package", "version", "opened_day",
+    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day",
                       "fix_by", "exploited", "overdue"}
 
 
@@ -1148,12 +1228,13 @@ def test_a_plan_answers_and_obeys_the_rules(api):
         assert set(plan) == {"day", "slots", "upgrades"}
         assert (plan["day"], plan["slots"]) == (day, slots)
         for u in plan["upgrades"]:
-            assert set(u) == {"deployment_id", "package", "version"}
+            assert set(u) == {"deployment_id", "ecosystem", "package", "version"}
         assert plan_problems(api, plan, day, slots, running, RELEASED) == [], (day, slots, plan)
     # a plan changes nothing a deployment runs, and no exposure
     for dep, pkgs in running.items():
         got = api.get(OPS, f"/deployments/{dep}").body["deployment"]["packages"]
-        assert got == [{"package": p, "version": v} for p, v in pkgs.items()]
+        assert got == [{"ecosystem": "plain", "package": p, "version": v}
+                       for p, v in pkgs.items()]
     assert len(api.exposures()) == 5
 
 
@@ -1203,7 +1284,8 @@ def test_versions_in_a_plan_compare_numerically(api):
     (e,) = api.exposures()
     assert e["version"] == "1.9.0"
     plan = expect(api.plan(0, 5), 201).body["plan"]
-    assert plan["upgrades"] == [{"deployment_id": "d3", "package": "libz", "version": "1.10.0"}]
+    assert plan["upgrades"] == [{"deployment_id": "d3", "ecosystem": "plain", "package": "libz",
+                                 "version": "1.10.0"}]
 
 
 # ------------------------------------------------------------------- export, import (§13)
@@ -1218,6 +1300,15 @@ def build_history(api):
     api.scan("d2", 4, {"libz": "1.2.0"})
     api.post(FEED, "/advisories/A1/exploited", {"day": 5}, key="exp-key")
     api.change("d3", 5, criticality=4, windows=[2])
+    for eco, pkg, v in (("heron", "libh", "2.0"), ("heron", "libh", "2.1"),
+                        ("crane", "libc", "1.0-1"), ("wren", "libw", "1.0.0-rc.1")):
+        api.release(pkg, v, 5, ecosystem=eco)
+    api.advisory("A3", package="libh", ecosystem="heron", severity=92, day=5,
+                 ranges=[{"introduced": None, "fixed": "2.1"}])
+    api.scan("d1", 5, {"libz": "1.0.0", "libq": "2.0.0", "heron/libh": "2.0.0",
+                       "crane/libc": "0:1.0-01", "wren/libw": "1.0.0-rc.1+x"})
+    api.yank("libh", "2.1.0", 5, ecosystem="heron", key="yank-key")
+    api.freeze("d2", 20, 25, 5, token=T2, key="freeze-key")
     api.post(OPS, "/tokens", {"role": "feed", "token": "feed-2", "day": 6}, key="tok-key")
     api.post(OPS, "/tokens", {"team_id": "t1", "token": "t1-2", "day": 6})
     api.plan(7, 3, key="plan-key")
@@ -1230,6 +1321,8 @@ def observe(api, feed="feed-2", team="t1-2"):
     out = {"summary": api.summary(), "exposures": api.exposures(),
            "advisories": [api.get(OPS, f"/advisories/{a}").body for a in ("A1", "A2")],
            "deployments": [api.get(OPS, f"/deployments/{d}").body for d in ("d1", "d2", "d3")],
+           "heron": api.exposures(ecosystem="heron"),
+           "advisory_3": api.get(OPS, "/advisories/A3").body,
            "t1": api.get(team, "/deployments/d1").status,
            "old_t1": api.get(T1, "/deployments/d1").status,
            "old_feed": api.release("libz", "9.0.0", 99, token=FEED).status}
@@ -1238,6 +1331,10 @@ def observe(api, feed="feed-2", team="t1-2"):
     out["replay_token"] = api.post(OPS, "/tokens", {"role": "feed", "token": "feed-2", "day": 6},
                                    key="tok-key").same()
     out["replay_plan"] = api.plan(7, 3, key="plan-key").same()
+    out["replay_yank"] = api.yank("libh", "2.1.0", 5, ecosystem="heron", key="yank-key",
+                                  token=feed).same()
+    out["replay_freeze"] = api.freeze("d2", 20, 25, 5, token=T2, key="freeze-key").same()
+    out["yanked_again"] = api.yank("libh", "2.1", 7, ecosystem="heron", token=feed).same()
     out["replay_refused"] = api.release("libz", "1.0.0", 7, key="refused-key",
                                        token=feed).same()
     out["stale"] = api.release("libz", "5.0.0", 0, token=feed).same()
@@ -1275,6 +1372,15 @@ def test_an_imported_service_behaves_like_the_exporting_one(api, server_b):
          {"day": 9, "packages": [{"package": "libz", "version": "1.0.0"},
                                  {"package": "libq", "version": "2.0.0"}]}, "n4"),
         ("POST", "/advisories/A9/exploited", "feed-2", {"day": 10}, "n5"),
+        ("POST", "/releases", "feed-2",
+         {"ecosystem": "heron", "package": "libh", "version": "2.2", "day": 10}, "n10"),
+        ("POST", "/yanks", "feed-2",
+         {"ecosystem": "heron", "package": "libh", "version": "2.2.0", "day": 10}, "n11"),
+        ("POST", "/freezes", T2, {"deployment_id": "d2", "from": 14, "until": 16, "day": 10},
+         "n12"),
+        ("POST", "/deployments/d3/scans", SCANNER,
+         {"day": 11, "packages": [{"ecosystem": "heron", "package": "libh", "version": "2.0"},
+                                  {"package": "libz", "version": "1.0.0"}]}, "n13"),
         ("POST", "/plans", OPS, {"day": 14, "slots": 2}, "n6"),
         ("POST", "/plans", OPS, {"day": 14, "slots": 2}, "n7"),
         ("POST", "/deployments/d2/changes", OPS, {"day": 15, "criticality": 1}, "n8"),
