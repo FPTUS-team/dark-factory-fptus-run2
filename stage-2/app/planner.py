@@ -36,7 +36,8 @@ EXPLOIT_SCALE = 1.0      # weight of the chance that an advisory is flagged expl
 OVERDUE_LOOK = 1         # 1: price in exposures turning overdue inside the horizon
 OPEN_SCALE = 1.0         # weight of exposures an upgrade would open
 PENDING_DAYS = 3         # an advisory published this recently with no fix released is waiting
-PENDING_COST = 2.0       # share of a slot's worth an upgrade loses when a waiting fix is due
+PENDING_COST = 0.5       # share of a slot's worth an upgrade loses when a waiting fix is due
+PROACTIVE = 1            # 1: deployments ride a shared slot to the version even with nothing to close
 PENDING_SHARE = 4.0      # members that share the repeat upgrade of a shared-slot package
 
 
@@ -218,6 +219,30 @@ def plan_start(fleet, day: int, slots: int) -> list[dict]:
                                  "package": package, "version": text})
                 break
     return upgrades
+
+
+def _riders(view: _View, actions: list[tuple], upgrades: list[dict]) -> list[dict]:
+    """Free upgrades on slots already in the plan: any other deployment that may be upgraded today
+    and runs an older version of a package the plan upgrades, when the upgrade opens no exposure
+    it is not already in."""
+    done = {(u["deployment_id"], u["ecosystem"], u["package"]) for u in upgrades}
+    riders = []
+    for action in actions:
+        if action[0] != "group":
+            continue
+        _, ecosystem, package, key, text, _ = action
+        after = view.cover(ecosystem, package, key)
+        for deployment_id in sorted(view.deployments):
+            running = view.deployments[deployment_id]["packages"].get((ecosystem, package))
+            if running is None or (deployment_id, ecosystem, package) in done \
+                    or not view.ready(deployment_id):
+                continue
+            at = vkey(ecosystem, running)
+            if at < key and after <= view.cover(ecosystem, package, at):
+                done.add((deployment_id, ecosystem, package))
+                riders.append({"deployment_id": deployment_id, "ecosystem": ecosystem,
+                               "package": package, "version": text})
+    return riders
 
 
 # --- the best policy ------------------------------------------------------------------------------
@@ -434,4 +459,6 @@ def plan_best(fleet, day: int, slots: int) -> list[dict]:
             for member in sorted(chosen, key=lambda m: m.deployment_id):
                 upgrades.append({"deployment_id": member.deployment_id, "ecosystem": ecosystem,
                                  "package": package, "version": text})
+    if PROACTIVE:
+        upgrades.extend(_riders(view, actions, upgrades))
     return upgrades

@@ -267,3 +267,23 @@ def test_random_fleets_obey_the_rules(policy, seed):
             ups = planner.plan(fleet, day, slots)
             check_rules(fleet, day, slots, ups)
             assert ups == planner.plan(fleet, day, slots)        # deterministic
+
+
+def test_a_deployment_with_nothing_to_close_rides_a_shared_slot_for_free():
+    fleet = heron_fleet(2)
+    fleet._deployments["d9"] = deployment("d9", {HERON: "1.0"}, windows=(0,))
+    fleet._deployments["d9"]["packages"][HERON] = "1.1"          # outside the advisory's range
+    ups = planner.plan(fleet, 0, 1)
+    assert cost(ups) == 1
+    assert {u["deployment_id"] for u in ups} == {"d1", "d2", "d9"}
+    check_rules(fleet, 0, 1, ups)
+
+
+def test_a_rider_is_not_sent_into_an_exposure_it_is_not_in():
+    fleet = FakeFleet(
+        [deployment("d1", {HERON: "1.0"}), deployment("d2", {HERON: "0.5"})],
+        releases(**{}) | {HERON: ["0.5", "1.0", "1.2"]},
+        [advisory("H1", "libz", [rng_range("1.0", "1.2")], ecosystem="heron"),
+         advisory("H2", "libz", [rng_range("1.2", None)], ecosystem="heron", severity=95)])
+    ups = planner.plan(fleet, 0, 1)
+    assert [(u["deployment_id"], u["version"]) for u in ups] == [("d1", "1.2")]
