@@ -1,0 +1,233 @@
+"""Request validation: turns a decoded JSON body into the arguments of one operation, or
+raises `422 validation_failed`. Nothing here reads or changes state."""
+from __future__ import annotations
+
+import re
+
+from . import versions
+from .errors import ApiError
+
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+MAX_RANGES = 10
+
+
+def fail(message: str):
+    raise ApiError(422, "validation_failed", message)
+
+
+def is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_id(value) -> bool:
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+
+
+def is_name(value) -> bool:
+    return isinstance(value, str) and NAME_RE.fullmatch(value) is not None
+
+
+def _object(body, required: tuple[str, ...], optional: tuple[str, ...] = (), what="body"):
+    if not isinstance(body, dict):
+        fail(f"{what} must be a JSON object")
+    for name in required:
+        if name not in body:
+            fail(f"{what} lacks {name}")
+    for name in body:
+        if name not in required and name not in optional:
+            fail(f"{what} has an unknown field {name}")
+    return body
+
+
+def _day(body) -> int:
+    day = body.get("day")
+    if not is_int(day) or day < 0:
+        fail("day must be an integer of 0 or more")
+    return day
+
+
+def _int_between(body, name: str, low: int, high: int) -> int:
+    value = body.get(name)
+    if not is_int(value) or not low <= value <= high:
+        fail(f"{name} must be an integer from {low} to {high}")
+    return value
+
+
+def _version(value, what="version") -> str:
+    if versions.parse(value) is None:
+        fail(f"{what} is not a version")
+    return value
+
+
+def _package(value) -> str:
+    if not is_name(value):
+        fail("package is not a valid package name")
+    return value
+
+
+def _windows(value) -> list[int]:
+    if not isinstance(value, list) or not value:
+        fail("windows must be a non-empty list")
+    if any(not is_int(w) or not 0 <= w <= 6 for w in value):
+        fail("windows are integers from 0 to 6")
+    if len(set(value)) != len(value):
+        fail("windows must be distinct")
+    return list(value)
+
+
+def _criticality(value) -> int:
+    if not is_int(value) or not 1 <= value <= 5:
+        fail("criticality must be an integer from 1 to 5")
+    return value
+
+
+# ---- request bodies -----------------------------------------------------------------------
+
+def release(body) -> dict:
+    _object(body, ("package", "version", "day"))
+    return {"package": _package(body["package"]), "version": _version(body["version"]),
+            "day": _day(body)}
+
+
+def _range(one) -> dict:
+    _object(one, ("introduced", "fixed"), what="a range")
+    introduced, fixed = one["introduced"], one["fixed"]
+    if introduced is not None:
+        _version(introduced, "introduced")
+    if fixed is not None:
+        _version(fixed, "fixed")
+    if introduced is not None and fixed is not None \
+            and not versions.key(introduced) < versions.key(fixed):
+        fail("introduced must be older than fixed")
+    return {"introduced": introduced, "fixed": fixed}
+
+
+def advisory(body) -> dict:
+    _object(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    if not is_id(body["advisory_id"]):
+        fail("advisory_id is not a valid id")
+    ranges = body["ranges"]
+    if not isinstance(ranges, list) or not 1 <= len(ranges) <= MAX_RANGES:
+        fail(f"ranges holds 1 to {MAX_RANGES} ranges")
+    return {"advisory_id": body["advisory_id"], "package": _package(body["package"]),
+            "ranges": [_range(one) for one in ranges],
+            "severity": _int_between(body, "severity", 0, 100),
+            "likelihood": _int_between(body, "likelihood", 0, 1000),
+            "day": _day(body)}
+
+
+def exploited(body) -> dict:
+    _object(body, ("day",))
+    return {"day": _day(body)}
+
+
+def scan(body) -> dict:
+    _object(body, ("day", "packages"))
+    packages = body["packages"]
+    if not isinstance(packages, list):
+        fail("packages must be a list")
+    seen, listed = set(), []
+    for one in packages:
+        _object(one, ("package", "version"), what="a package entry")
+        name = _package(one["package"])
+        if name in seen:
+            fail(f"{name} is listed twice")
+        seen.add(name)
+        listed.append({"package": name, "version": _version(one["version"])})
+    return {"day": _day(body), "packages": listed}
+
+
+def change(body) -> dict:
+    _object(body, ("day",), ("criticality", "windows"))
+    if "criticality" not in body and "windows" not in body:
+        fail("a change carries criticality or windows")
+    args = {"day": _day(body), "criticality": None, "windows": None}
+    if "criticality" in body:
+        args["criticality"] = _criticality(body["criticality"])
+    if "windows" in body:
+        args["windows"] = _windows(body["windows"])
+    return args
+
+
+def token(body) -> dict:
+    _object(body, ("token", "day"), ("role", "team_id"))
+    if ("role" in body) == ("team_id" in body):
+        fail("name exactly one of role and team_id")
+    if not isinstance(body["token"], str) or not body["token"]:
+        fail("token must be a non-empty string")
+    args = {"token": body["token"], "day": _day(body), "role": None, "team_id": None}
+    if "role" in body:
+        if body["role"] not in ("feed", "scanner"):
+            fail("role is feed or scanner")
+        args["role"] = body["role"]
+    else:
+        if not is_id(body["team_id"]):
+            fail("team_id is not a valid id")
+        args["team_id"] = body["team_id"]
+    return args
+
+
+def plan(body) -> dict:
+    _object(body, ("day", "slots"))
+    return {"day": _day(body), "slots": _int_between(body, "slots", 0, 1000)}
+
+
+def reset(body) -> dict:
+    """A reset body (§4). Returns it unchanged when it is valid."""
+    _object(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+    tokens = []
+    for name in ("feed_token", "scanner_token", "ops_token"):
+        tokens.append(body[name])
+    teams = body["teams"]
+    if not isinstance(teams, list):
+        fail("teams must be a list")
+    team_ids = set()
+    for team in teams:
+        _object(team, ("team_id", "token"), what="a team")
+        if not is_id(team["team_id"]):
+            fail("team_id is not a valid id")
+        if team["team_id"] in team_ids:
+            fail("team ids must be unique")
+        team_ids.add(team["team_id"])
+        tokens.append(team["token"])
+    if any(not isinstance(t, str) or not t for t in tokens):
+        fail("tokens must be non-empty strings")
+    if len(set(tokens)) != len(tokens):
+        fail("tokens must be unique")
+    deployments = body["deployments"]
+    if not isinstance(deployments, list):
+        fail("deployments must be a list")
+    seen = set()
+    for one in deployments:
+        _object(one, ("deployment_id", "team_id", "criticality", "windows"), what="a deployment")
+        if not is_id(one["deployment_id"]):
+            fail("deployment_id is not a valid id")
+        if one["deployment_id"] in seen:
+            fail("deployment ids must be unique")
+        seen.add(one["deployment_id"])
+        if one["team_id"] not in team_ids:
+            fail("a deployment's team_id must be a listed team")
+        _criticality(one["criticality"])
+        _windows(one["windows"])
+    return body
+
+
+# ---- query of GET /exposures --------------------------------------------------------------
+
+def exposure_query(query: dict[str, str]) -> dict:
+    """`limit` and `after` of a listing; `deployment_id` is checked by the caller against the
+    fleet. Returns {"limit": int, "after": (deployment_id, advisory_id) | None}."""
+    limit = 100
+    if "limit" in query:
+        text = query["limit"]
+        if not re.fullmatch(r"[0-9]{1,6}", text) or not 1 <= int(text) <= 500:
+            fail("limit is an integer from 1 to 500")
+        limit = int(text)
+    after = None
+    if "after" in query:
+        parts = query["after"].split("/")
+        if len(parts) != 2 or not is_id(parts[0]) or not is_id(parts[1]):
+            fail("after is <deployment_id>/<advisory_id>")
+        after = (parts[0], parts[1])
+    return {"limit": limit, "after": after}
