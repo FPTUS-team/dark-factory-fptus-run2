@@ -23,6 +23,7 @@ EXPLOITED, OVERDUE = 10, 5                                # §11
 MEAN_EXPLOIT_DELAY = 10.0                                 # days; the feed's exploit pattern
 # Tunables of the best policy (measured with tools/measure.py).
 MIN_HORIZON = 4          # fewest days an upgrade is assumed to save
+WAIT_SCALE = 1.0         # weight of the days until the deployment's next window
 EXTRA_WAIT = 0           # days added to the wait until the deployment's next window
 EXPLOIT_SCALE = 1.0      # weight of the chance that an advisory is flagged exploited later
 OVERDUE_LOOK = 1         # 1: price in exposures turning overdue inside the horizon
@@ -244,7 +245,7 @@ def plan_best(fleet, day: int, slots: int) -> list[dict]:
     options = []
     for (deployment_id, package), rows in sorted(groups.items()):
         deployment = view.deployments[deployment_id]
-        horizon = max(MIN_HORIZON, _wait(deployment["windows"], day) + EXTRA_WAIT)
+        horizon = max(MIN_HORIZON, round(WAIT_SCALE * _wait(deployment["windows"], day)) + EXTRA_WAIT)
         running = vkey(rows[0]["version"])
         criticality = deployment["criticality"]
         versions = [c for c in view.candidates(package) if c[0] > running]
