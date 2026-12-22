@@ -1,6 +1,6 @@
 """HTTP contract tests derived from the Exposure stage-1 specification.
 
-Each test talks to a real `python -m app` subprocess (port 8201, fresh DATA_DIR) over HTTP.
+Each test talks to a real `python -m app` subprocess (a free port from the operating system, fresh DATA_DIR) over HTTP.
 They skip cleanly while the server is not in the tree.  Section numbers (§) refer to the spec.
 """
 from __future__ import annotations
@@ -26,8 +26,6 @@ STAGE = pathlib.Path(__file__).resolve().parent.parent
 HAVE_SERVER = (STAGE / "app" / "server.py").exists() and (STAGE / "app" / "__main__.py").exists()
 pytestmark = pytest.mark.skipif(not HAVE_SERVER, reason="app/server.py is not in the tree yet")
 
-PORT = 8201
-PORT_B = 8202
 
 FEED, SCANNER, OPS = "feed-token", "scanner-token", "ops-token"
 T1, T2 = "team-token-t1", "team-token-t2"
@@ -74,11 +72,22 @@ def free(port: int) -> bool:
         return probe.connect_ex(("127.0.0.1", port)) != 0
 
 
-class Server:
-    """One `python -m app` process on a port and a data directory."""
+def free_port() -> int:
+    """A port the operating system has just given out: bind to 0 and read it back."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
-    def __init__(self, port: int, data_dir: str | None = None):
-        self.port = port
+
+class Server:
+    """One `python -m app` process on a port and a data directory.
+
+    Without a port the server takes a free one from the operating system; a restart on the same
+    Server keeps the port it had."""
+
+    def __init__(self, port: int | None = None, data_dir: str | None = None):
+        self.port = port or free_port()
+        self.started = False
         self.data_dir = data_dir or tempfile.mkdtemp(prefix="exposure-data-")
         self.own_dir = data_dir is None
         self.proc = None
@@ -86,7 +95,10 @@ class Server:
         self.log = None
 
     def start(self, timeout: float = 60.0, cwd=None) -> float:
+        if not self.started and not free(self.port):
+            self.port = free_port()
         assert free(self.port), f"port {self.port} is already in use"
+        self.started = True
         env = {**os.environ, "PORT": str(self.port), "DATA_DIR": self.data_dir,
                "PYTHONUNBUFFERED": "1"}
         self.log = open(pathlib.Path(self.data_dir).parent / f"exposure-{self.port}.log", "ab")
@@ -239,7 +251,7 @@ def expect(reply, status, code=None):
 
 @pytest.fixture(scope="module")
 def server():
-    srv = Server(PORT)
+    srv = Server()
     srv.start()
     yield srv
     srv.stop()
@@ -254,7 +266,7 @@ def api(server):
 
 @pytest.fixture(scope="module")
 def server_b():
-    srv = Server(PORT_B)
+    srv = Server()
     srv.start()
     yield srv
     srv.stop()
