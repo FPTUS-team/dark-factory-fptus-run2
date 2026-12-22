@@ -47,8 +47,10 @@ PENDING_SHARE = 4.0      # members that share the repeat upgrade of a shared-slo
 MAX_BUNDLE = 4           # most packages a bundle moves in the main search
 BRANCH = 3               # versions tried per mending move in the main search
 PER_START = 2            # bundles kept per (exposure, target version)
-NODES = 80               # search nodes per (exposure, target version) in the main search
-FILL_NODES = 60000       # search nodes for the whole of the exhaustive fill (rule 4)
+NODES = 30               # search nodes per (exposure, target version) in the main search
+NEGATIVE_FILL = 0        # 1: bundles that lose value fill slots left over, best first (else by weight)
+MEMBERS = 4              # versions of one kind tried before giving up on a bundle
+FILL_NODES = 200000      # search nodes for the whole of the exhaustive fill (rule 4)
 
 
 @functools.lru_cache(maxsize=None)
@@ -65,8 +67,10 @@ def bounds(ecosystem: str, ranges: list[dict]) -> tuple:
 
 def covers(parsed: tuple, at) -> bool:
     """Whether the version key `at` lies inside the parsed ranges."""
-    return any((low is None or at >= low) and (high is None or at < high)
-               for low, high in parsed)
+    for low, high in parsed:
+        if (low is None or at >= low) and (high is None or at < high):
+            return True
+    return False
 
 
 def fix_days(severity: int) -> int:
@@ -105,6 +109,8 @@ class _View:
         self._parsed: dict[str, tuple] = {}
         self._cover: dict[tuple, frozenset] = {}
         self._candidates: dict[tuple, list] = {}
+        self._classes: dict[tuple, list] = {}
+        self._opened: dict[tuple, frozenset] = {}
         self._needs: dict[tuple, tuple] = {}
         # a fleet without requirements (a stage-2 model) has none to meet
         self._requires_of = getattr(fleet, "requires_of", lambda *_: [])
@@ -193,6 +199,28 @@ class _View:
             self._candidates[at] = found
         return self._candidates[at]
 
+    def opened(self, ecosystem: str, package: str, was, will) -> frozenset:
+        """Ids of the advisories whose ranges hold the version key `will` but not `was`."""
+        at = (ecosystem, package, was, will)
+        if at not in self._opened:
+            self._opened[at] = self.cover(ecosystem, package, will) - self.cover(
+                ecosystem, package, was)
+        return self._opened[at]
+
+    def classes(self, ecosystem: str, package: str) -> list[list[tuple]]:
+        """The installable versions of the package grouped by the advisories they are inside, each
+        group (key, text, cover) newest first and the groups by their newest member, newest
+        first. A bundle may need an older member of a group: the newest cannot always meet the
+        requirements of what is installed with it."""
+        at = (ecosystem, package)
+        if at not in self._classes:
+            groups: dict[frozenset, list] = {}
+            for key, text in reversed(self.versions(ecosystem, package)):
+                cover = self.cover(ecosystem, package, key)
+                groups.setdefault(cover, []).append((key, text, cover))
+            self._classes[at] = list(groups.values())
+        return self._classes[at]
+
     def exposure_weight(self, row: dict) -> int:
         """§11 weight of an open exposure on `day`."""
         deployment = self.deployments[row["deployment_id"]]
@@ -227,16 +255,28 @@ class _View:
         """The first requirement on or of a package in `moved` ({(ecosystem, package): (text,
         key)}) that does not hold once the deployment runs them, as (holder, required package,
         parsed range), or None (stage 3, "Plans", rule 3)."""
-        running = self.running(deployment_id)
-        look = set(moved)
-        if self._holders_any.get(deployment_id, True):
+        running = self._running.get(deployment_id) or self.running(deployment_id)
+        holders = self._holders.get(deployment_id)
+        if holders is None:
             holders = self.holders(deployment_id)
-            for at in moved:
-                if at in holders:
-                    look.update(holders[at])
+        cache = self._needs
+        if len(moved) == 1:                               # the common case: one upgrade
+            for at, (text, key) in moved.items():
+                found = cache.get((at, key))
+                if found is None:
+                    found = self.needs(at, text, key)
+                if not found and at not in holders:
+                    return None
+        look = set(moved)
+        for at in moved:
+            if at in holders:
+                look.update(holders[at])
         for at in sorted(look) if len(look) > 1 else look:
             text, key = moved[at] if at in moved else running[at]
-            for dep, need in self.needs(at, text, key):
+            found = cache.get((at, key))
+            if found is None:
+                found = self.needs(at, text, key)
+            for dep, need in found:
                 if at in moved or dep in moved:
                     there = moved[dep] if dep in moved else running.get(dep)
                     if there is None or not covers(need, there[1]):
@@ -270,8 +310,6 @@ class _View:
                 return
             seen.add(mark)
             budget[0] -= 1
-            if fits is not None and not fits(chosen):
-                return
             problem = self.violation(deployment_id, {**planned, **chosen})
             if problem is None:
                 found.append(dict(chosen))
@@ -286,9 +324,12 @@ class _View:
             if branch is not None:
                 moves = moves[:branch]
             for at, (key, text) in mends + [(holder, pair) for pair in moves]:
-                search({**chosen, at: (text, key)})
+                child = {**chosen, at: (text, key)}
+                if fits is None or fits(child):
+                    search(child)
 
-        search(dict(start))
+        if fits is None or fits(start):
+            search(dict(start))
         return found
 
 
@@ -513,36 +554,61 @@ class _Site:  # pylint: disable=too-few-public-methods
         self.criticality = deployment["criticality"]
         self.horizon = max(MIN_HORIZON, round(WAIT_SCALE * _wait(deployment["windows"],
                                                                    view.day)) + EXTRA_WAIT)
+        self._prep: dict[tuple, tuple] = {}
+        self._opens: dict[str, float] = {}
         self.held: dict[tuple, dict] = {}            # package -> {advisory id: exposure row}
         for row in view.exposures_of(deployment_id):
             self.held.setdefault((row["ecosystem"], row["package"]), {})[
                 row["advisory_id"]] = row
 
+    def prepared(self, at: tuple) -> tuple:
+        """(expected loss by held advisory, held advisory ids, the held advisories an upgrade
+        would leave waiting for a fix still to ship) for one package of the deployment."""
+        found = self._prep.get(at)
+        if found is None:
+            view = self.view
+            held = self.held.get(at, {})
+            lost = {aid: self.expect.loss(self.criticality, view.advisory(aid), row["fix_by"],
+                                          self.horizon)
+                    for aid, row in held.items()}
+            waiting = frozenset()
+            if held and PENDING_COST:
+                was = view.running(self.deployment_id)[at][1]
+                waiting = frozenset(
+                    aid for aid in held
+                    if view.day - view.advisory(aid)["published_day"] <= PENDING_DAYS
+                    and not any(k > was and aid not in c for k, _, c in view.candidates(*at)))
+            found = self._prep[at] = (lost, frozenset(held), waiting)
+        return found
+
+    def opens(self, aid: str) -> float:
+        """Expected loss of an exposure to the advisory opened today, until the next window."""
+        found = self._opens.get(aid)
+        if found is None:
+            view = self.view
+            advisory = view.advisory(aid)
+            found = self._opens[aid] = OPEN_SCALE * self.expect.loss(
+                self.criticality, advisory, view.day + fix_days(advisory["severity"]),
+                self.horizon)
+        return found
+
     def worth(self, moved: dict) -> tuple[float, bool]:
         """(saving, waiting): expected loss the upgrades `moved` avoid, less what they open, and
         whether a fix for an exposure they leave is about to ship."""
-        view, expect, day = self.view, self.expect, self.view.day
+        view = self.view
         running, total, waiting = view.running(self.deployment_id), 0.0, False
-        loss, criticality, horizon = expect.loss, self.criticality, self.horizon
         for at, (_, key) in moved.items():
-            before = view.cover(at[0], at[1], running[at][1])
             after = view.cover(at[0], at[1], key)
-            held = self.held.get(at, {})
-            for aid, row in held.items():
-                if aid not in after:
-                    total += loss(criticality, view.advisory(aid), row["fix_by"], horizon)
-            if after - before:
-                for aid in after - before:
-                    advisory = view.advisory(aid)
-                    total -= OPEN_SCALE * loss(
-                        criticality, advisory, day + fix_days(advisory["severity"]), horizon)
-            if PENDING_COST and not waiting:
-                for aid in held:
-                    if aid in after and day - view.advisory(aid)["published_day"] <= PENDING_DAYS \
-                            and not any(k > running[at][1] and aid not in c
-                                        for k, _, c in view.candidates(*at)):
-                        waiting = True
-                        break
+            lost, held, pending = self.prepared(at)
+            if held:
+                for aid in held - after:
+                    total += lost[aid]
+                if pending and not waiting and not pending.isdisjoint(after):
+                    waiting = True
+            opened = view.opened(at[0], at[1], running[at][1], key)
+            if opened:
+                for aid in opened:
+                    total -= self.opens(aid)
         return total, waiting
 
 
@@ -551,9 +617,9 @@ class _Bundle:  # pylint: disable=too-few-public-methods
 
     __slots__ = ("moved", "deployment_id", "gain", "waiting", "shared", "plain", "pair")
 
-    def __init__(self, site: _Site, moved: dict):
+    def __init__(self, site: _Site, moved: dict, worth: tuple | None = None):
         self.moved, self.deployment_id = moved, site.deployment_id
-        self.gain, self.waiting = site.worth(moved)
+        self.gain, self.waiting = site.worth(moved) if worth is None else worth
         shared, plain = [], 0
         for at, (_, key) in moved.items():
             if at[0] in SHARED:
@@ -567,7 +633,8 @@ class _Bundle:  # pylint: disable=too-few-public-methods
 
 def _bundles(view: _View, sites: dict) -> list[_Bundle]:
     """Every bundle worth looking at: for each deployment, each package with open exposures and
-    each version that closes some of them, the sets that make the move legal."""
+    each set of advisories its versions are inside, the sets of upgrades that make the move legal
+    for the newest version of that kind that has one."""
     found, seen = [], set()
     for deployment_id in sorted(sites):
         site = sites[deployment_id]
@@ -575,22 +642,49 @@ def _bundles(view: _View, sites: dict) -> list[_Bundle]:
         for at in sorted(site.held):
             if at not in running:
                 continue
-            above = running[at][1]
-            held = site.held[at]
-            for key, text, after in view.candidates(*at):
-                if key <= above or all(aid in after for aid in held):
-                    continue                              # not newer, or closes nothing
-                start = {at: (text, key)}
-                if view.violation(deployment_id, start) is None:
-                    sets = [start]                    # nothing it needs is missing: no mending
-                else:
+            was = running[at][1]
+            lost, held, pending = site.prepared(at)
+            best = None                                   # the best plain upgrade with no mending
+            for members in view.classes(*at):
+                if members[0][0] <= was:
+                    break                                 # the kinds go by their newest version
+                after = members[0][2]
+                closed = held - after
+                if not closed:
+                    continue                              # closes nothing
+                saved = sum([lost[aid] for aid in closed])
+                for key, text, _ in members[:MEMBERS]:
+                    if key <= was:
+                        break
+                    start = {at: (text, key)}
+                    if view.violation(deployment_id, start) is None:
+                        value = saved
+                        opened = view.opened(at[0], at[1], was, key)
+                        if opened:
+                            value -= sum([site.opens(aid) for aid in opened])
+                        value = (value, bool(pending) and not pending.isdisjoint(after))
+                        if value[0] <= 0 and not NEGATIVE_FILL:
+                            break                         # it would never be taken (_fill, not
+                        if at[0] not in SHARED:           # this, leaves no slot idle)
+                            # a plain upgrade takes one slot whatever the version: only the
+                            # best one can matter
+                            if best is None or value[0] > best[0][0]:
+                                best = (value, start)
+                        else:
+                            found.append(_Bundle(site, start, value))
+                        break
                     sets = view.solutions(deployment_id, {}, start, branch=BRANCH,
                                           limit=MAX_BUNDLE, nodes=NODES, keep=PER_START)
-                for moved in sets:
-                    mark = (deployment_id, frozenset((p, pair[1]) for p, pair in moved.items()))
-                    if mark not in seen:
-                        seen.add(mark)
-                        found.append(_Bundle(site, moved))
+                    if sets:
+                        for moved in sets:
+                            mark = (deployment_id,
+                                    frozenset((p, pair[1]) for p, pair in moved.items()))
+                            if mark not in seen:
+                                seen.add(mark)
+                                found.append(_Bundle(site, moved))
+                        break
+            if best is not None:
+                found.append(_Bundle(site, best[1], best[0]))
     return found
 
 
@@ -646,7 +740,7 @@ def _select(view: _View, bundles: list[_Bundle], slots: int, mu: float) -> tuple
             return False                                   # nothing new
         return view.violation(bundle.deployment_id, {**have, **extra}) is None
 
-    for floor in (0.0, -math.inf):
+    for floor in (0.0, -math.inf) if NEGATIVE_FILL else (0.0,):
         heap = []
         for number in range(len(bundles)):
             if not dead[number]:
