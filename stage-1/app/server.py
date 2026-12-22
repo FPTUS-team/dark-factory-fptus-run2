@@ -21,7 +21,8 @@ from .journal import Journal
 
 FORMAT = "exposure-state"
 FORMAT_VERSION = 1
-MAX_BODY = 256 * 1024 * 1024
+MAX_BODY = 256 * 1024 * 1024      # state transfer
+SMALL_BODY = 1024 * 1024           # every other request
 KEY_MAX = 200
 ROLES = ("feed", "scanner", "ops", "team")
 
@@ -105,6 +106,20 @@ def checksum(lines: list[str]) -> str:
         digest.update(line.encode())
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+def _no_duplicates(pairs):
+    """A JSON object that repeats a name is refused."""
+    found = {}
+    for name, value in pairs:
+        if name in found:
+            raise ValueError("a name is repeated")
+        found[name] = value
+    return found
+
+
+def _no_constants(name):
+    raise ValueError(name)
 
 
 def _canonical(body) -> str:
@@ -250,10 +265,14 @@ class Service:
     # -- mutations ---------------------------------------------------------------------------
 
     @staticmethod
-    def _json(raw: bytes):
+    def _json(raw):
+        """The decoded body. `raw` is None when the body was larger than allowed."""
+        if raw is None:
+            validate.fail("the body is too large")
         try:
-            return json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates,
+                              parse_constant=_no_constants)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             validate.fail("the body is not valid JSON")
 
     def _mutation(self, name, ids, path, headers, raw, who):
@@ -353,36 +372,39 @@ def make_server(service: Service, host: str, port: int) -> ThreadingHTTPServer:
         def log_message(self, *args):  # silence the access log
             pass
 
-        def _body(self) -> bytes | None:
+        def _body(self):
+            """The request body; None when it is larger than this request may carry (the rest
+            of it is read and dropped so the connection stays usable)."""
+            limit = MAX_BODY if self.path.startswith("/_test/") else SMALL_BODY
             if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                chunks = []
+                chunks, total = [], 0
                 while True:
                     size = int(self.rfile.readline(1024).split(b";")[0].strip() or b"0", 16)
                     if size == 0:
                         while self.rfile.readline(1024).strip():
                             pass
-                        return b"".join(chunks)
-                    chunks.append(self.rfile.read(size))
+                        return b"".join(chunks) if total <= limit else None
+                    total += size
+                    data = self.rfile.read(size)
+                    if total <= limit:
+                        chunks.append(data)
                     self.rfile.readline(8)
             length = self.headers.get("Content-Length")
             if not length:
                 return b""
             size = int(length)
-            if size < 0 or size > MAX_BODY:
-                return None
-            return self.rfile.read(size)
-
-        def _serve(self):
-            try:
-                raw = self._body()
-            except (ValueError, OSError):
-                raw = None
-            if raw is None:
+            if size < 0:
+                raise ValueError("negative length")
+            if size <= limit:
+                return self.rfile.read(size)
+            if size > MAX_BODY:
                 self.close_connection = True
-                status, body = 400, error_body("bad_request", "the request body is unreadable")
             else:
-                headers = {k.lower(): v for k, v in self.headers.items()}
-                status, body = service.handle(self.command, self.path, headers, raw)
+                while size > 0:
+                    size -= len(self.rfile.read(min(size, 1 << 20)) or b"\0" * size)
+            return None
+
+        def _reply(self, status: int, body: bytes):
             head = [f"HTTP/1.1 {status} {HTTPStatus(status).phrase}",
                     "Content-Type: application/json",
                     f"Content-Length: {len(body)}"]
@@ -393,7 +415,26 @@ def make_server(service: Service, host: str, port: int) -> ThreadingHTTPServer:
                 payload += body
             self.wfile.write(payload)
 
-        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _serve
+        def _serve(self):
+            try:
+                raw = self._body()
+            except (ValueError, OSError):
+                self.close_connection = True
+                return self._reply(400, error_body("bad_request",
+                                                   "the request body is unreadable"))
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            status, body = service.handle(self.command, self.path, headers, raw)
+            self._reply(status, body)
+
+        def send_error(self, code, message=None, explain=None):  # the error envelope, always
+            self.close_connection = True
+            self.command = getattr(self, "command", None) or "GET"
+            self._reply(code, error_body("bad_request", message or HTTPStatus(code).phrase))
+
+        def __getattr__(self, name):  # any method name reaches the router, which answers 404/405
+            if name.startswith("do_"):
+                return self._serve
+            raise AttributeError(name)
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
