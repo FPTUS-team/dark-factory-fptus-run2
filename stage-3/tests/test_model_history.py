@@ -271,7 +271,7 @@ ECOS = {"plain": ["1.0.0", "1.1.0", "1.2.0", "2.0.0", "2.1.0"],
         "heron": ["1", "1.1", "1.2", "2.0", "2.1"]}
 
 
-def build_history(seed, days=40):
+def build_history(seed, days=60):
     """A random but valid run of requests, as (method, args, day) tuples that worked."""
     rng = random.Random(seed)
     f = Fleet(reset_body(deployments=6, teams=3))
@@ -310,7 +310,7 @@ def build_history(seed, days=40):
                     adv_ids.append(body["advisory_id"])
             elif roll < 0.8:
                 dep = f"d{rng.randint(1, 6)}"
-                mine = [r for r in released if r[0] == eco]
+                mine = sorted(r for r in released if r[0] == eco)
                 chosen, seen = [], set()
                 for _e, package, version in rng.sample(mine, min(len(mine), rng.randint(0, 6))):
                     if (package) not in seen:
