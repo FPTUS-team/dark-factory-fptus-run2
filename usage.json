@@ -1,0 +1,24 @@
+{
+  "workspace": "band-work/run2 (PC seats: lead, builder-a, builder-b, builder-c; Mac seat: verifier)",
+  "sessions": 10,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 2956,
+      "cache_write": 3859302,
+      "cache_read": 271573895,
+      "output": 1461063,
+      "first": "2026-12-22T05:30:02.509Z",
+      "last": "2026-12-22T12:16:11.931Z",
+      "sessions": 6
+    },
+    "claude-opus-5-5": {
+      "input": 1850,
+      "cache_write": 1613253,
+      "cache_read": 145359414,
+      "output": 465300,
+      "first": "2026-12-22T05:30:00.928Z",
+      "last": "2026-12-22T12:17:45.923Z",
+      "sessions": 4
+    }
+  }
+}
