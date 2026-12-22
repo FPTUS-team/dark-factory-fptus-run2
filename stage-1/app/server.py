@@ -25,6 +25,7 @@ MAX_BODY = 256 * 1024 * 1024      # state transfer
 SMALL_BODY = 1024 * 1024           # every other request
 KEY_MAX = 200
 ROLES = ("feed", "scanner", "ops", "team")
+RECORD_KEYS = {"t", "who", "key", "path", "req", "status", "resp"}
 
 
 def dumps(value) -> str:
@@ -99,9 +100,10 @@ def route(method: str, path: str):
     raise ApiError(404, "not_found", "no such endpoint")
 
 
-def checksum(lines: list[str]) -> str:
-    """sha256 over the format tag and the journal records of an export."""
-    digest = hashlib.sha256(f"{FORMAT}/{FORMAT_VERSION}\n".encode())
+def checksum(lines: list[str], day) -> str:
+    """sha256 over everything an export carries but the checksum: the format tag, its
+    version, its day and the journal records."""
+    digest = hashlib.sha256(f"{FORMAT}/{FORMAT_VERSION}/{day!r}\n".encode())
     for line in lines:
         digest.update(line.encode())
         digest.update(b"\n")
@@ -154,6 +156,11 @@ class Service:
             if not isinstance(rec, dict):
                 raise ValueError("a record is not an object")
             kind = rec.get("t")
+            if strict:
+                shape = {"reset": {"t", "body"}, "idem": RECORD_KEYS,
+                         "op": RECORD_KEYS | ({"upgrades"} if "upgrades" in rec else set())}
+                if kind not in shape or set(rec) != shape[kind]:
+                    raise ValueError("a record has other fields than this service writes")
             if kind == "reset":
                 fleet = self.make_fleet(validate.reset(rec["body"]))
                 idem = {}
@@ -339,7 +346,7 @@ class Service:
     def _export(self, raw):
         day = self.fleet.day if self.fleet is not None else 0
         head = dumps({"format": FORMAT, "version": FORMAT_VERSION, "day": day})[:-1]
-        tail = ',"checksum":"' + checksum(self.lines) + '"}'
+        tail = ',"checksum":"' + checksum(self.lines, day) + '"}'
         return 200, (head + ',"records":[' + ",".join(self.lines) + "]" + tail).encode()
 
     def _import(self, raw):
@@ -351,7 +358,7 @@ class Service:
                 or not isinstance(document.get("records"), list)):
             validate.fail("this is not an export of this service")
         lines = [dumps(rec) for rec in document["records"]]
-        if document.get("checksum") != checksum(lines):
+        if document.get("checksum") != checksum(lines, document.get("day")):
             validate.fail("the checksum of the records does not match")
         try:
             fleet, idem = self._replay(lines, strict=True)

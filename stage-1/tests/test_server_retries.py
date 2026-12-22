@@ -133,7 +133,8 @@ def test_export_is_json_with_every_record(tmp_path):
 def _signed(document, records):
     from app.server import checksum, dumps
     lines = [dumps(r) for r in records]
-    return {**document, "records": records, "checksum": checksum(lines)}
+    return {**document, "records": records,
+            "checksum": checksum(lines, document["day"])}
 
 
 def test_an_edited_or_forged_document_is_422_and_changes_nothing(tmp_path):
@@ -155,7 +156,19 @@ def test_an_edited_or_forged_document_is_422_and_changes_nothing(tmp_path):
     def remove_a_record(d):
         del d["records"][2]
 
-    bad = [edited(lambda d: d.update(zzz=1)), edited(edit_a_record), edited(remove_a_record),
+    def missing(name):
+        return edited(lambda d: d.pop(name))
+
+    bad = [edited(lambda d: d.update(zzz=1)), missing("format"), missing("version"),
+           missing("day"), missing("records"), missing("checksum"),
+           edited(lambda d: d.update(version=2)), edited(lambda d: d.update(version="1")),
+           edited(lambda d: d.update(day=d["day"] + 1)),
+           edited(lambda d: d.update(day=str(d["day"]))),
+           edited(lambda d: d["records"][3].update(extra=1)),
+           _signed(edited(lambda d: None), [document["records"][0]] + [
+               {**r, "extra": 1} for r in document["records"][1:2]]),
+           _signed(edited(lambda d: None), [{**document["records"][0], "extra": 1}]),
+           edited(edit_a_record), edited(remove_a_record),
            edited(lambda d: d.update(checksum="0" * 64)),
            edited(lambda d: d.pop("checksum")), edited(lambda d: d.update(day=0)),
            [], "text", None, 5, {}, {"records": []},
