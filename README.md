@@ -4,7 +4,7 @@
 - Track: Exposure
 - Factory: one lead, three builders and one verifier, in one Band room on two machines
 
-- Video (4 minutes): https://youtu.be/Yqf9FikiErc
+- Video (4 min 35 s, with screen recordings of the Band room): https://youtu.be/rX7MV4upD0M
 - Slides: [slides/FPTUS-dark-factory.pdf](slides/FPTUS-dark-factory.pdf)
 
 `mandates/` holds each seat's standing instructions and `setup/` the two scripts that create the
