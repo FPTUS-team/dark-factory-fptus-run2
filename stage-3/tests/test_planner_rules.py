@@ -3,8 +3,8 @@ starting policy."""
 import pytest
 
 from app import planner
-from test_planner_support import (FakeFleet, advisory, check_rules, cost, deployment, random_fleet,
-                                  releases, rng_range)
+from test_planner_support import (FakeFleet, advisory, broken, check_rules, cost, deployment,
+                                  random_fleet, releases, rng_range)
 
 
 @pytest.fixture(params=["start", "best"])
@@ -287,3 +287,111 @@ def test_a_rider_is_not_sent_into_an_exposure_it_is_not_in():
          advisory("H2", "libz", [rng_range("1.2", None)], ecosystem="heron", severity=95)])
     ups = planner.plan(fleet, 0, 1)
     assert [(u["deployment_id"], u["version"]) for u in ups] == [("d1", "1.2")]
+
+
+# --- requirements (stage 3) ---------------------------------------------------------------------
+
+BELOW_2 = rng_range(None, "2.0.0")
+FROM_2 = rng_range("2.0.0", None)
+
+
+def bundle_fleet(slots_needed=3, extra_deployments=0):
+    """libz has the advisory; api and worker need libz below 2.0.0 now and from 2.0.0 later, so
+    the fix takes libz, api and worker together: three slots."""
+    requires = {}
+    for name in ("api", "worker")[:slots_needed - 1]:
+        requires[("plain", name, "1.0.0")] = [{"package": "libz", "range": BELOW_2}]
+        requires[("plain", name, "2.0.0")] = [{"package": "libz", "range": FROM_2}]
+    packages = {"libz": "1.0.0", "api": "1.0.0", "worker": "1.0.0"}
+    return FakeFleet(
+        [deployment("d1", packages)] + [deployment(f"x{i}", {"p": "1.0.0"})
+                                        for i in range(extra_deployments)],
+        releases(libz=["1.0.0", "2.0.0"], api=["1.0.0", "2.0.0"], worker=["1.0.0", "2.0.0"],
+                 p=["1.0.0", "1.1.0"]),
+        [advisory("A1", "libz", [rng_range("1.0.0", "2.0.0")], severity=95),
+         advisory("P1", "p", [rng_range(None, "1.1.0")], severity=10)], requires=requires)
+
+
+def test_a_fix_that_drags_two_packages_along_takes_three_slots(policy):
+    fleet = bundle_fleet()
+    ups = planner.plan(fleet, 0, 3)
+    assert sorted(u["package"] for u in ups) == ["api", "libz", "worker"]
+    assert {u["version"] for u in ups} == {"2.0.0"}
+    check_rules(fleet, 0, 3, ups)
+
+
+def test_two_slots_cannot_carry_that_bundle(policy):
+    fleet = bundle_fleet()
+    for slots in (1, 2):
+        ups = planner.plan(fleet, 0, slots)
+        assert broken(fleet, fleet.planning_deployments()[0]["packages"],
+                      {(u["ecosystem"], u["package"]): u["version"] for u in ups}) is None
+        check_rules(fleet, 0, slots, ups)
+        assert not any(u["package"] == "libz" for u in ups)
+
+
+def test_the_bundle_beats_a_small_fix_only_when_it_is_worth_it():
+    # one slot goes to the severe bundle only if it fits; with one extra slot the cheap fix of
+    # another deployment is taken as well (rule 4 leaves no slot idle)
+    fleet = bundle_fleet(extra_deployments=2)
+    ups = planner.plan(fleet, 0, 5)
+    assert len(ups) == 5
+    check_rules(fleet, 0, 5, ups)
+
+
+def test_a_requirement_on_an_upgraded_package_is_met(policy):
+    # worker needs libz below 2.0.0; upgrading libz alone would break it, so worker moves too
+    fleet = bundle_fleet(slots_needed=3)
+    ups = planner.plan(fleet, 0, 9)
+    assert {u["package"] for u in ups if u["deployment_id"] == "d1"} == {"api", "libz", "worker"}
+
+
+def test_an_upgrade_needing_a_missing_package_is_not_allowed(policy):
+    fleet = FakeFleet(
+        [deployment("d1", {"app": "1.0.0"})], releases(app=["1.0.0", "1.1.0"], libz=["1.0.0"]),
+        [advisory("A1", "app", [rng_range(None, "1.1.0")])],
+        requires={("plain", "app", "1.1.0"): [{"package": "libz", "range": FROM_2}]})
+    assert planner.plan(fleet, 0, 5) == []
+
+
+def test_an_older_version_is_chosen_when_the_newest_cannot_be_met(policy):
+    fleet = FakeFleet(
+        [deployment("d1", {"app": "1.0.0", "libz": "1.0.0"})],
+        releases(app=["1.0.0", "1.1.0", "1.2.0"], libz=["1.0.0", "2.0.0"]),
+        [advisory("A1", "app", [rng_range(None, "1.1.0")])],
+        requires={("plain", "app", "1.2.0"): [{"package": "libz", "range": FROM_2}],
+                  ("plain", "libz", "2.0.0"): [{"package": "app", "range": rng_range("1.2.0", None)}]})
+    ups = planner.plan(fleet, 0, 1)
+    check_rules(fleet, 0, 1, ups)
+    assert [(u["package"], u["version"]) for u in ups] == [("app", "1.1.0")]
+
+
+def test_start_walks_again_after_each_upgrade(monkeypatch):
+    # api's upgrade is allowed only once libz has moved: the walk must come back to it
+    monkeypatch.setenv("EXPOSURE_PLANNER", "start")
+    fleet = FakeFleet(
+        [deployment("d1", {"api": "1.0.0", "libz": "1.0.0"}, criticality=5)],
+        releases(api=["1.0.0", "1.1.0"], libz=["1.0.0", "1.1.0"]),
+        [advisory("A1", "api", [rng_range(None, "1.1.0")], severity=99),
+         advisory("A2", "libz", [rng_range(None, "1.1.0")], severity=10)],
+        requires={("plain", "api", "1.1.0"): [{"package": "libz", "range": rng_range("1.1.0", None)}]})
+    ups = planner.plan(fleet, 0, 5)
+    assert sorted((u["package"], u["version"]) for u in ups) == [("api", "1.1.0"), ("libz", "1.1.0")]
+    check_rules(fleet, 0, 5, ups)
+
+
+def test_start_takes_the_set_with_the_fewest_upgrades(monkeypatch):
+    monkeypatch.setenv("EXPOSURE_PLANNER", "start")
+    fleet = bundle_fleet()
+    assert sorted(u["package"] for u in planner.plan(fleet, 0, 9)
+                  if u["deployment_id"] == "d1") == ["api", "libz", "worker"]
+
+
+@pytest.mark.parametrize("seed", range(80))
+def test_random_fleets_with_requirements_obey_the_rules(policy, seed):
+    fleet = random_fleet(seed, with_requirements=True)
+    for day in (0, 3, 6):
+        for slots in (0, 1, 2, 3, 5, 40):
+            ups = planner.plan(fleet, day, slots)
+            check_rules(fleet, day, slots, ups)
+            assert ups == planner.plan(fleet, day, slots)

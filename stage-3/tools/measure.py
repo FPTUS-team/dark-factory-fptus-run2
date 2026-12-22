@@ -1,9 +1,9 @@
 """Measure the planner the way the Exposure score does (participant guide, "The Exposure score").
 
-For each seed a quarter of the stage's simulator (`world_2.make_quarter`) is played twice against
+For each seed a quarter of the stage's simulator (`world_3.make_quarter`) is played twice against
 the service: once with the §14 starting policy (EXPOSURE_PLANNER=start) and once with the planner
 under test (variable unset). The quarter's loss is the §11 loss the simulator keeps; the score of a
-quarter is `held.quarter_score(loss, start_loss)`. Quarters are audited with `world_2.audit`.
+quarter is `held.quarter_score(loss, start_loss)`. Quarters are audited with `world_3.audit`.
 
 Two ways to reach the service:
   --mode http    starts `python -m app` twice (ports from --port, one per policy, separate
@@ -14,10 +14,10 @@ Two ways to reach the service:
 Seed sets: TUNING seeds may be looked at while changing the planner; HELDOUT seeds, which are
 disjoint and include other quarter sizes, decide whether a change is kept.
 
-Usage (from stage-1/, kickoff checkout in EXPOSURE_KICKOFF or --kickoff):
+Usage (from stage-3/, kickoff checkout in EXPOSURE_KICKOFF or --kickoff):
     python tools/measure.py                       # tuning + held-out, in process
     python tools/measure.py --set heldout --mode http --port 8301
-    python tools/measure.py --seeds 5,6 --size largest
+    python tools/measure.py --seeds 5,6 --size largest --profile shared
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ import time
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = HERE.parent                                   # stage-1/
+ROOT = HERE.parent                                   # stage-3/
 DEFAULT_KICKOFF = "D:/03_Development_Projects/band-work/run2/kickoff"
 CACHE = HERE / ".start_losses.json"                  # the starting policy's loss never changes
 
@@ -43,10 +43,24 @@ SIZES = {                                            # make_quarter keyword argu
     "largest": {"deployments": 300, "teams": 20, "packages": 100, "advisories": 600,
                 "days": 180},
 }
-TUNING = [(1, "default"), (2, "default"), (3, "small"), (4, "default"), (5, "small"),
-          (6, "wide")]
-HELDOUT = [(101, "default"), (102, "default"), (103, "small"), (104, "wide"), (105, "default"),
-           (106, "largest"), (107, "small"), (108, "default")]
+WAVE_PACKAGES, WAVE_ADVISORIES = 15, 5               # what the bundle profiles add (5 waves)
+# (seed, size, profile): the profiles of stage 3 are standard, shared and staggered
+TUNING = [(1, "default", "standard"), (2, "default", "shared"), (3, "small", "staggered"),
+          (4, "default", "standard"), (5, "small", "shared"), (6, "wide", "staggered")]
+HELDOUT = [(101, "default", "standard"), (102, "default", "shared"),
+           (103, "small", "staggered"), (104, "wide", "standard"),
+           (105, "default", "staggered"), (106, "largest", "shared"),
+           (107, "small", "standard"), (108, "default", "staggered")]
+
+
+def sizes(size: str, profile: str) -> dict:
+    """make_quarter's sizes: a bundle profile keeps the data volume of spec section 2 by having
+    fewer ordinary packages and advisories (each wave adds three packages and an advisory)."""
+    found = dict(SIZES[size])
+    if profile != "standard" and size in ("wide", "largest"):
+        found["packages"] -= WAVE_PACKAGES
+        found["advisories"] -= WAVE_ADVISORIES
+    return found
 
 
 def load_world(kickoff: str):
@@ -54,18 +68,18 @@ def load_world(kickoff: str):
     sys.path.insert(0, str(pathlib.Path(kickoff) / "challenges" / "exposure" / "test"))
     sys.path.insert(0, str(ROOT))
     import held                                       # pylint: disable=import-error,import-outside-toplevel
-    import world_2                                    # pylint: disable=import-error,import-outside-toplevel
-    return world_2, held
+    import world_3                                    # pylint: disable=import-error,import-outside-toplevel
+    return world_3, held
 
 
 # --- a service in process -------------------------------------------------------------------
 
 class InProcess:
-    """`world_2`'s service interface answered by `app.model.Fleet` directly (no HTTP, no
+    """`world_3`'s service interface answered by `app.model.Fleet` directly (no HTTP, no
     authentication, no retries)."""
 
-    def __init__(self, world_2):
-        self.world = world_2
+    def __init__(self, world_3):
+        self.world = world_3
         self.fleet = None
         self.calls, self.slowest = 0, 0.0
 
@@ -77,16 +91,17 @@ class InProcess:
         del token
         parts = path.strip("/").split("/")
         started = time.monotonic()
+        as_of = int(params["as_of"]) if params.get("as_of") is not None else None
         if parts == ["exposures"]:
             after = params.get("after")
             out = self.fleet.exposures(
                 ecosystem=params.get("ecosystem") or None,
                 limit=int(params.get("limit", 100)),
-                after=tuple(after.split("/")) if after else None)
+                after=tuple(after.split("/")) if after else None, as_of=as_of)
         elif parts == ["summary"]:
-            out = self.fleet.summary()
+            out = self.fleet.summary(as_of=as_of)
         elif parts[0] == "deployments":
-            out = self.fleet.deployment(parts[1])
+            out = self.fleet.deployment(parts[1], as_of=as_of)
         elif parts[0] == "advisories":
             out = self.fleet.advisory(parts[1])
         else:
@@ -103,7 +118,8 @@ class InProcess:
         try:
             if parts == ["releases"]:
                 out, status = fleet.release(body.get("ecosystem", "plain"), body["package"],
-                                            body["version"], body["day"]), 201
+                                            body["version"], body["day"],
+                                            requires=body.get("requires")), 201
             elif parts == ["advisories"]:
                 out, status = fleet.publish({**body, "ecosystem": body.get("ecosystem", "plain")}), 201
             elif parts == ["yanks"]:
@@ -172,32 +188,36 @@ class Served:
 
 # --- playing a quarter ------------------------------------------------------------------------
 
-def play(world_2, service, quarter: dict) -> dict:
+def play(world_3, service, quarter: dict) -> dict:
     """One quarter played to its end and audited; the loss and the slowest call."""
-    played = world_2.World(quarter, service, 2)
+    played = world_3.World(quarter, service, 3)
     played.play()
-    world_2.audit(played)
+    if os.environ.get("MEASURE_NO_PAST"):            # a model without history: skip the old reads
+        world_3.world_2.audit(played)
+    else:
+        world_3.audit(played)
     return {"loss": played.result.loss, "slowest": round(service.slowest, 3)}
 
 
-def run_quarter(world_2, mode: str, port: int, seed: int, size: str, policy: str) -> dict:
-    """Play the quarter of `seed` at `size` under `policy` ("start" or "best")."""
-    quarter = world_2.make_quarter(seed, **SIZES[size])
+def run_quarter(world_3, mode: str, port: int, seed: int, size: str, profile: str,
+                policy: str) -> dict:
+    """Play the quarter of `seed` at `size` and `profile` under `policy` ("start" or "best")."""
+    quarter = world_3.make_quarter(seed, profile=profile, **sizes(size, profile))
     if mode == "inproc":
         old = os.environ.pop("EXPOSURE_PLANNER", None)
         if policy == "start":
             os.environ["EXPOSURE_PLANNER"] = "start"
         try:
-            return play(world_2, InProcess(world_2), quarter)
+            return play(world_3, InProcess(world_3), quarter)
         finally:
             os.environ.pop("EXPOSURE_PLANNER", None)
             if old is not None:
                 os.environ["EXPOSURE_PLANNER"] = old
     served = Served(port, policy)
     try:
-        http = world_2.Http(f"http://127.0.0.1:{port}")
+        http = world_3.Http(f"http://127.0.0.1:{port}")
         try:
-            return play(world_2, http, quarter)
+            return play(world_3, http, quarter)
         finally:
             http.close()
     finally:
@@ -221,9 +241,9 @@ def _init(kickoff: str, params: list[str]) -> None:
 
 def _job(task: tuple) -> dict:
     """One quarter under one policy; a rule break or misreport is returned, not raised."""
-    mode, port, seed, size, policy = task
+    mode, port, seed, size, profile, policy = task
     try:
-        return run_quarter(_WORLD, mode, port, seed, size, policy)
+        return run_quarter(_WORLD, mode, port, seed, size, profile, policy)
     except Exception as error:                       # pylint: disable=broad-exception-caught
         return {"loss": None, "broke": f"{type(error).__name__}: {error}"[:300]}
 
@@ -235,7 +255,7 @@ def measure(args) -> int:
     cache = json.loads(CACHE.read_text()) if CACHE.is_file() else {}
     sets = {"tuning": TUNING, "heldout": HELDOUT}
     if args.seeds:
-        sets = {"seeds": [(int(s), args.size) for s in args.seeds.split(",")]}
+        sets = {"seeds": [(int(s), args.size, args.profile) for s in args.seeds.split(",")]}
     elif args.set != "both":
         sets = {args.set: sets[args.set]}
     status = 0
@@ -246,26 +266,26 @@ def measure(args) -> int:
         for name, rows in sets.items():
             print(f"== {name} ({args.mode})")
             started = time.time()
-            need = [(args.mode, args.port + 2 * i, seed, size, "start")
-                    for i, (seed, size) in enumerate(rows)
-                    if f"{seed}/{size}" not in cache or args.refresh]
+            need = [(args.mode, args.port + 2 * i, seed, size, profile, "start")
+                    for i, (seed, size, profile) in enumerate(rows)
+                    if f"{seed}/{size}/{profile}" not in cache or args.refresh]
             for task, got in zip(need, pool.map(_job, need)):
                 if got["loss"] is None:
-                    raise SystemExit(f"the starting policy broke on {task[2:4]}: {got['broke']}")
-                cache[f"{task[2]}/{task[3]}"] = got["loss"]
+                    raise SystemExit(f"the starting policy broke on {task[2:5]}: {got['broke']}")
+                cache[f"{task[2]}/{task[3]}/{task[4]}"] = got["loss"]
             CACHE.write_text(json.dumps(cache, indent=1))
-            tasks = [(args.mode, args.port + 2 * i + 1, seed, size, "best")
-                     for i, (seed, size) in enumerate(rows)]
+            tasks = [(args.mode, args.port + 2 * i + 1, seed, size, profile, "best")
+                     for i, (seed, size, profile) in enumerate(rows)]
             scores = []
-            for (seed, size), got in zip(rows, pool.map(_job, tasks)):
-                start_loss = cache[f"{seed}/{size}"]
+            for (seed, size, profile), got in zip(rows, pool.map(_job, tasks)):
+                start_loss = cache[f"{seed}/{size}/{profile}"]
                 if got["loss"] is None:
                     score, status, note = 0.0, 1, f"BROKE {got['broke']}"
                 else:
                     score = held.quarter_score(got["loss"], start_loss)
                     note = f"slowest call {got['slowest']} s"
                 scores.append(score)
-                print(f"seed {seed:>4} {size:<8} start_loss {start_loss:>12} loss "
+                print(f"seed {seed:>4} {size:<8} {profile:<9} start_loss {start_loss:>12} loss "
                       f"{got['loss']!s:>12} score {score:>5}  {note}", flush=True)
             print(f"-- {name} mean score {sum(scores) / len(scores):.2f} "
                   f"({time.time() - started:.0f} s)", flush=True)
@@ -279,6 +299,8 @@ def main() -> int:
     parser.add_argument("--set", choices=("tuning", "heldout", "both"), default="both")
     parser.add_argument("--seeds", help="comma-separated seeds to play instead of a set")
     parser.add_argument("--size", choices=sorted(SIZES), default="default")
+    parser.add_argument("--profile", choices=("standard", "shared", "staggered"),
+                        default="standard", help="the stage-3 profile of --seeds")
     parser.add_argument("--port", type=int, default=8301,
                         help="start policy's port; the planner under test uses port + 1")
     parser.add_argument("--kickoff", default=os.environ.get("EXPOSURE_KICKOFF", DEFAULT_KICKOFF))

@@ -1,23 +1,28 @@
-"""The patch planner: which upgrades to make on a day (stage-1 §1 rules 3 and 4, §10, §11, §14 and
-stage-2 "Plans", "Yanked releases", "Freezes").
+"""The patch planner: which upgrades to make on a day (stage-1 §1 rules 3 and 4, §10, §11, §14;
+stage-2 "Plans", "Yanked releases", "Freezes"; stage-3 "Requirements" and "Plans").
 
 `plan(fleet, day, slots)` reads the fleet only through the planner view (`planning_deployments`,
-`open_exposures`, `advisory_record`, `advisories_of`, `installable`, `frozen`) and returns upgrades
-`{"deployment_id", "ecosystem", "package", "version"}` with the version written as released. It is
-deterministic.
+`open_exposures`, `advisory_record`, `advisories_of`, `installable`, `frozen`, `requires_of`) and
+returns upgrades `{"deployment_id", "ecosystem", "package", "version"}` with the version written as
+released. It is deterministic.
 
 Slots: an upgrade of a `plain` package takes a slot of its own; the upgrades of one `wren`, `heron`
 or `crane` package to the same version, on any number of deployments, take one slot together.
 
+Requirements: after a deployment's upgrades of a day are carried out together, every requirement
+of an upgraded package and every requirement on an upgraded package holds. An upgrade that closes
+an exposure may therefore need others in the same deployment: a bundle.
+
 Two policies:
-* `EXPOSURE_PLANNER=start` - the starting policy (§14 as stage 2 restates it), used to measure.
-* otherwise - the best policy: every upgrade is valued by the expected loss it avoids over the days
-  until the deployment's next window; a shared-slot package is upgraded as a group, whole fleet at
-  once, for one slot; the actions with the largest saving take the slots.
+* `EXPOSURE_PLANNER=start` - the starting policy (§14 as stage 3 restates it), used to measure.
+* otherwise - the best policy: every bundle of upgrades is valued by the expected loss it avoids
+  over the days until the deployment's next window, priced in slots (a shared slot is shared by
+  everything that uses it); the bundles with the largest saving per slot take the slots.
 """
 from __future__ import annotations
 
 import functools
+import heapq
 import math
 import os
 
@@ -39,6 +44,11 @@ PENDING_DAYS = 3         # an advisory published this recently with no fix relea
 PENDING_COST = 0.5       # share of a slot's worth an upgrade loses when a waiting fix is due
 PROACTIVE = 1            # 1: deployments ride a shared slot to the version even with nothing to close
 PENDING_SHARE = 4.0      # members that share the repeat upgrade of a shared-slot package
+MAX_BUNDLE = 4           # most packages a bundle moves in the main search
+BRANCH = 3               # versions tried per mending move in the main search
+PER_START = 2            # bundles kept per (exposure, target version)
+NODES = 80               # search nodes per (exposure, target version) in the main search
+FILL_NODES = 60000       # search nodes for the whole of the exhaustive fill (rule 4)
 
 
 @functools.lru_cache(maxsize=None)
@@ -87,6 +97,7 @@ class _View:
         self.fleet, self.day = fleet, day
         self.deployments = {d["deployment_id"]: d for d in fleet.planning_deployments()}
         self.exposures = fleet.open_exposures()
+        self._running: dict[str, dict] = {}
         self._ready: dict[str, bool] = {}
         self._advisories: dict[str, dict] = {}
         self._versions: dict[tuple, list] = {}
@@ -94,6 +105,20 @@ class _View:
         self._parsed: dict[str, tuple] = {}
         self._cover: dict[tuple, frozenset] = {}
         self._candidates: dict[tuple, list] = {}
+        self._needs: dict[tuple, tuple] = {}
+        # a fleet without requirements (a stage-2 model) has none to meet
+        self._requires_of = getattr(fleet, "requires_of", lambda *_: [])
+        self._holders: dict[str, dict] = {}
+        self._holders_any: dict[str, bool] = {}
+        self._by_deployment: dict[str, list] | None = None
+
+    def running(self, deployment_id: str) -> dict:
+        """What the deployment runs: {(ecosystem, package): (text, key)}."""
+        if deployment_id not in self._running:
+            packages = self.deployments[deployment_id]["packages"]
+            self._running[deployment_id] = {
+                at: (text, vkey(at[0], text)) for at, text in sorted(packages.items())}
+        return self._running[deployment_id]
 
     def ready(self, deployment_id: str) -> bool:
         """Whether a plan may upgrade the deployment today: in its windows and not frozen."""
@@ -103,6 +128,17 @@ class _View:
                 deployment and self.day % 7 in deployment["windows"]
                 and not self.fleet.frozen(deployment_id, self.day))
         return self._ready[deployment_id]
+
+    def needs(self, at: tuple, text: str, key) -> tuple:
+        """What the release of the package at `at` that `text` is the same version as requires:
+        ((ecosystem, package), parsed range), ..."""
+        found = self._needs.get((at, key))
+        if found is None:
+            ecosystem = at[0]
+            found = tuple(((ecosystem, r["package"]), bounds(ecosystem, [r["range"]]))
+                          for r in self._requires_of(ecosystem, at[1], text))
+            self._needs[(at, key)] = found
+        return found
 
     def advisory(self, advisory_id: str) -> dict:
         """The advisory record, cached."""
@@ -166,6 +202,95 @@ class _View:
                       exploited_day is not None and exploited_day <= self.day,
                       self.day > row["fix_by"])
 
+    # ---- requirements -----------------------------------------------------------------------
+
+    def exposures_of(self, deployment_id: str) -> list[dict]:
+        """The open exposures of one deployment."""
+        if self._by_deployment is None:
+            self._by_deployment = {}
+            for row in self.exposures:
+                self._by_deployment.setdefault(row["deployment_id"], []).append(row)
+        return self._by_deployment.get(deployment_id, [])
+
+    def holders(self, deployment_id: str) -> dict:
+        """{required package: [packages of the deployment whose running release requires it]}."""
+        if deployment_id not in self._holders:
+            found: dict[tuple, list] = {}
+            for at, (text, key) in self.running(deployment_id).items():
+                for dep, _ in self.needs(at, text, key):
+                    found.setdefault(dep, []).append(at)
+            self._holders[deployment_id] = found
+            self._holders_any[deployment_id] = bool(found)
+        return self._holders[deployment_id]
+
+    def violation(self, deployment_id: str, moved: dict):
+        """The first requirement on or of a package in `moved` ({(ecosystem, package): (text,
+        key)}) that does not hold once the deployment runs them, as (holder, required package,
+        parsed range), or None (stage 3, "Plans", rule 3)."""
+        running = self.running(deployment_id)
+        look = set(moved)
+        if self._holders_any.get(deployment_id, True):
+            holders = self.holders(deployment_id)
+            for at in moved:
+                if at in holders:
+                    look.update(holders[at])
+        for at in sorted(look) if len(look) > 1 else look:
+            text, key = moved[at] if at in moved else running[at]
+            for dep, need in self.needs(at, text, key):
+                if at in moved or dep in moved:
+                    there = moved[dep] if dep in moved else running.get(dep)
+                    if there is None or not covers(need, there[1]):
+                        return at, dep, need
+        return None
+
+    def solutions(self, deployment_id: str, planned: dict, start: dict, *, branch, limit, nodes,
+                  keep, fits=None) -> list[dict]:
+        """Sets of upgrades of the deployment, each holding `start` and the upgrades already
+        `planned`, that leave every requirement holding, found by mending a requirement left
+        broken: move the required package into its range, or the requiring package to a newer
+        release (each package at most once). Up to `keep` sets in the order found; at most
+        `limit` packages and `nodes` search steps; `branch` newest versions tried per move
+        (None: all); `fits(extra)` may refuse a set that takes too many slots."""
+        base = self.running(deployment_id)
+        found: list[dict] = []
+        seen: set = set()
+        budget = nodes if isinstance(nodes, list) else [nodes]
+
+        def newer(at: tuple, chosen: dict):
+            if at in chosen or at in planned or at not in base:
+                return []
+            above = base[at][1]
+            return [(k, v) for k, v in reversed(self.versions(*at)) if k > above]
+
+        def search(chosen: dict) -> None:
+            if len(found) >= keep or budget[0] <= 0:
+                return
+            mark = frozenset((at, pair[1]) for at, pair in chosen.items())
+            if mark in seen:
+                return
+            seen.add(mark)
+            budget[0] -= 1
+            if fits is not None and not fits(chosen):
+                return
+            problem = self.violation(deployment_id, {**planned, **chosen})
+            if problem is None:
+                found.append(dict(chosen))
+                return
+            if limit is not None and len(chosen) >= limit:
+                return
+            holder, dep, need = problem
+            mends = [(dep, pair) for pair in newer(dep, chosen) if covers(need, pair[0])]
+            if branch is not None:
+                mends = mends[:branch]
+            moves = newer(holder, chosen)
+            if branch is not None:
+                moves = moves[:branch]
+            for at, (key, text) in mends + [(holder, pair) for pair in moves]:
+                search({**chosen, at: (text, key)})
+
+        search(dict(start))
+        return found
+
 
 class _Slots:
     """The slots a plan's upgrades take: one per plain upgrade, one per package and version of the
@@ -180,69 +305,150 @@ class _Slots:
         """Slots taken so far."""
         return self.plain + len(self.groups)
 
-    def extra(self, ecosystem: str, package: str, key) -> int:
-        """Slots one more upgrade of this package to this version would add."""
-        return 1 if ecosystem not in SHARED else int((ecosystem, package, key) not in self.groups)
+    def price(self, moved: dict) -> int:
+        """Slots the upgrades `moved` ({at: (text, key)}) would add."""
+        added, fresh = 0, set()
+        for at, (_, key) in moved.items():
+            if at[0] not in SHARED:
+                added += 1
+            elif (at[0], at[1], key) not in self.groups:
+                fresh.add((at[0], at[1], key))
+        return added + len(fresh)
 
-    def add(self, ecosystem: str, package: str, key) -> None:
-        """Count an upgrade."""
-        if ecosystem in SHARED:
-            self.groups.add((ecosystem, package, key))
-        else:
-            self.plain += 1
+    def add(self, moved: dict) -> None:
+        """Count upgrades."""
+        for at, (_, key) in moved.items():
+            if at[0] in SHARED:
+                self.groups.add((at[0], at[1], key))
+            else:
+                self.plain += 1
+
+
+def _upgrades(plan_sets: dict) -> list[dict]:
+    """The plan as the API lists it: by deployment, then ecosystem and package."""
+    return [{"deployment_id": deployment_id, "ecosystem": at[0], "package": at[1],
+             "version": text}
+            for deployment_id in sorted(plan_sets)
+            for at, (text, _) in sorted(plan_sets[deployment_id].items())]
 
 
 # --- the starting policy -----------------------------------------------------------------------
 
 def plan_start(fleet, day: int, slots: int) -> list[dict]:
-    """The starting policy: exposures by weight, the oldest version that closes each, within the
-    slots; an exposure no version closes within the slots is passed over."""
+    """The starting policy: exposures by weight; a walk adds the upgrade of the first exposure
+    that rule 3 allows, to the oldest version that closes it and that rule 3 allows, then walks
+    again; a walk that adds nothing takes the first exposure that a set of one deployment's
+    upgrades, which rule 3 allows together, closes, and adds a set with the fewest upgrades.
+
+    Walking again from the top is done without looking at exposures whose answer cannot have
+    changed: what rule 3 allows for an exposure depends only on its deployment's plan so far
+    and, for a shared package, on the slots already paid for that package."""
     view = _View(fleet, day)
-    ranked = []
-    for row in view.exposures:
-        if view.ready(row["deployment_id"]):
-            ranked.append((-view.exposure_weight(row), row["deployment_id"], row["advisory_id"],
-                           row["ecosystem"], row["package"], row["version"]))
-    ranked.sort()
-    upgrades, done, taken = [], set(), _Slots()
-    for _, deployment_id, advisory_id, ecosystem, package, running in ranked:
-        if (deployment_id, ecosystem, package) in done:
-            continue
-        at = vkey(ecosystem, running)
-        parsed = view.parsed(ecosystem, view.advisory(advisory_id))
-        for key, text in view.versions(ecosystem, package):
-            if key > at and not covers(parsed, key) \
-                    and taken.used + taken.extra(ecosystem, package, key) <= slots:
-                taken.add(ecosystem, package, key)
-                done.add((deployment_id, ecosystem, package))
-                upgrades.append({"deployment_id": deployment_id, "ecosystem": ecosystem,
-                                 "package": package, "version": text})
+    ranked = sorted((-view.exposure_weight(row), row["deployment_id"], row["advisory_id"],
+                     (row["ecosystem"], row["package"]))
+                    for row in view.exposures if view.ready(row["deployment_id"]))
+    chosen: dict[str, dict] = {}
+    taken = _Slots()
+    by_deployment: dict[str, list[int]] = {}
+    by_package: dict[tuple, list[int]] = {}
+    for number, (_, deployment_id, _, at) in enumerate(ranked):
+        by_deployment.setdefault(deployment_id, []).append(number)
+        by_package.setdefault(at, []).append(number)
+
+    closer_cache: dict[tuple, list] = {}
+
+    def closers(deployment_id: str, advisory_id: str, at: tuple) -> list[tuple]:
+        above = view.running(deployment_id)[at][1]
+        found = closer_cache.get((at, above, advisory_id))
+        if found is None:
+            parsed = view.parsed(at[0], view.advisory(advisory_id))
+            found = closer_cache[(at, above, advisory_id)] = [
+                (key, text) for key, text in view.versions(*at)
+                if key > above and not covers(parsed, key)]
+        return found
+
+    def room(extra: dict) -> bool:
+        return taken.used + taken.price(extra) <= slots
+
+    wants_set: set[int] = set()        # a closer that fits the slots was refused for a requirement
+    cost_blocked: set[int] = set()     # a closer was refused for want of slots
+
+    def single(number: int) -> dict | None:
+        _, deployment_id, advisory_id, at = ranked[number]
+        if at in chosen.get(deployment_id, {}):
+            return None
+        wants_set.discard(number)
+        cost_blocked.discard(number)
+        for key, text in closers(deployment_id, advisory_id, at):
+            extra = {at: (text, key)}
+            if not room(extra):
+                cost_blocked.add(number)
+            elif view.violation(deployment_id, {**chosen.get(deployment_id, {}), **extra}) is None:
+                return extra
+            else:
+                wants_set.add(number)
+        return None
+
+    def smallest_set(number: int) -> dict | None:
+        _, deployment_id, advisory_id, at = ranked[number]
+        have = chosen.get(deployment_id, {})
+        if at in have:
+            return None
+        targets = closers(deployment_id, advisory_id, at)
+        for size in range(2, 12):
+            best = None
+            for key, text in targets:
+                for found in view.solutions(deployment_id, have, {at: (text, key)}, branch=None,
+                                            limit=size, nodes=2000, keep=50, fits=room):
+                    if best is None or len(found) < len(best):
+                        best = found
+                if best:
+                    return best
+        return None
+
+    heap: list[int] = list(range(len(ranked)))     # exposures to look at again, by position
+    queued = set(heap)
+
+    def commit(number: int, extra: dict) -> None:
+        deployment_id = ranked[number][1]
+        fresh = taken.price(extra)
+        taken.add(extra)
+        chosen.setdefault(deployment_id, {}).update(extra)
+        # its requirements may now hold, and a package paid for may now be joined
+        dirty = [n for n in by_deployment[deployment_id] if n in wants_set]
+        if fresh:
+            for at in extra:
+                if at[0] in SHARED:
+                    dirty.extend(n for n in by_package.get(at, ()) if n in cost_blocked)
+        for other in dirty:
+            if other not in queued:
+                queued.add(other)
+                heapq.heappush(heap, other)
+
+    failed: dict[int, tuple] = {}
+    while True:
+        while heap:
+            number = heapq.heappop(heap)
+            queued.discard(number)
+            extra = single(number)
+            if extra:
+                commit(number, extra)
+        added = False
+        for number in sorted(wants_set):
+            _, deployment_id, _, at = ranked[number]
+            stamp = (len(chosen.get(deployment_id, ())), len(taken.groups) if at[0] in SHARED else 0)
+            if failed.get(number) == stamp:
+                continue                                         # nothing it depends on changed
+            extra = smallest_set(number)
+            if extra is None:
+                failed[number] = stamp
+            else:
+                commit(number, extra)
+                added = True
                 break
-    return upgrades
-
-
-def _riders(view: _View, actions: list[tuple], upgrades: list[dict]) -> list[dict]:
-    """Free upgrades on slots already in the plan: any other deployment that may be upgraded today
-    and runs an older version of a package the plan upgrades, when the upgrade opens no exposure
-    it is not already in."""
-    done = {(u["deployment_id"], u["ecosystem"], u["package"]) for u in upgrades}
-    riders = []
-    for action in actions:
-        if action[0] != "group":
-            continue
-        _, ecosystem, package, key, text, _ = action
-        after = view.cover(ecosystem, package, key)
-        for deployment_id in sorted(view.deployments):
-            running = view.deployments[deployment_id]["packages"].get((ecosystem, package))
-            if running is None or (deployment_id, ecosystem, package) in done \
-                    or not view.ready(deployment_id):
-                continue
-            at = vkey(ecosystem, running)
-            if at < key and after <= view.cover(ecosystem, package, at):
-                done.add((deployment_id, ecosystem, package))
-                riders.append({"deployment_id": deployment_id, "ecosystem": ecosystem,
-                               "package": package, "version": text})
-    return riders
+        if not added:
+            break
+    return _upgrades(chosen)
 
 
 # --- the best policy ------------------------------------------------------------------------------
@@ -298,167 +504,261 @@ def _wait(windows: list[int], day: int) -> int:
     return 7
 
 
-class _Member:  # pylint: disable=too-few-public-methods
-    """One deployment's package with open exposures, and what each upgrade of it would save."""
+class _Site:  # pylint: disable=too-few-public-methods
+    """One deployment's view of today: what its exposures are worth and what is open."""
 
-    def __init__(self, deployment_id: str, ecosystem: str, package: str):
-        self.deployment_id, self.ecosystem, self.package = deployment_id, ecosystem, package
-        self.gains: dict = {}        # version key -> (saving, text) of an upgrade that closes
-        self.waiting = False         # a fix is about to ship: a second upgrade will be needed
-
-    def best(self, penalty: float):
-        """(saving, key, text) of the best single upgrade, ties to the newest; or None."""
-        found = None
-        for key, (gain, text) in self.gains.items():
-            if found is None or gain - penalty > found[0] or \
-                    (gain - penalty == found[0] and key > found[1]):
-                found = (gain - penalty, key, text)
-        return found
-
-
-def _members(view: _View, day: int) -> list[_Member]:
-    """Every deployment package with an open exposure a plan may act on today."""
-    expect = _Expect(day)
-    groups: dict[tuple, list[dict]] = {}
-    for row in view.exposures:
-        if view.ready(row["deployment_id"]):
-            groups.setdefault((row["deployment_id"], row["ecosystem"], row["package"]),
-                              []).append(row)
-    found = []
-    for (deployment_id, ecosystem, package), rows in sorted(groups.items()):
+    def __init__(self, view: _View, expect: _Expect, deployment_id: str):
         deployment = view.deployments[deployment_id]
-        horizon = max(MIN_HORIZON, round(WAIT_SCALE * _wait(deployment["windows"], day))
-                      + EXTRA_WAIT)
-        running = vkey(ecosystem, rows[0]["version"])
-        options = [c for c in view.candidates(ecosystem, package) if c[0] > running]
-        if not options:
-            continue
-        criticality = deployment["criticality"]
-        held = {row["advisory_id"]: row for row in rows}
-        before = view.cover(ecosystem, package, running)
-        member = _Member(deployment_id, ecosystem, package)
-        for key, text, after in options:
-            if all(aid in after for aid in held):
-                continue                                   # closes nothing: not a candidate
-            closed = sum(expect.loss(criticality, view.advisory(aid), held[aid]["fix_by"],
-                                     horizon) for aid in held if aid not in after)
-            opened = sum(expect.loss(criticality, view.advisory(aid),
-                                     day + fix_days(view.advisory(aid)["severity"]), horizon)
-                         for aid in after - before)
-            member.gains[key] = (closed - OPEN_SCALE * opened, text)
-        if member.gains:
-            member.waiting = bool(PENDING_COST) and any(
-                day - view.advisory(aid)["published_day"] <= PENDING_DAYS
-                and all(aid in after for _, _, after in options) for aid in held)
-            found.append(member)
+        self.deployment_id, self.view, self.expect = deployment_id, view, expect
+        self.criticality = deployment["criticality"]
+        self.horizon = max(MIN_HORIZON, round(WAIT_SCALE * _wait(deployment["windows"],
+                                                                   view.day)) + EXTRA_WAIT)
+        self.held: dict[tuple, dict] = {}            # package -> {advisory id: exposure row}
+        for row in view.exposures_of(deployment_id):
+            self.held.setdefault((row["ecosystem"], row["package"]), {})[
+                row["advisory_id"]] = row
+
+    def worth(self, moved: dict) -> tuple[float, bool]:
+        """(saving, waiting): expected loss the upgrades `moved` avoid, less what they open, and
+        whether a fix for an exposure they leave is about to ship."""
+        view, expect, day = self.view, self.expect, self.view.day
+        running, total, waiting = view.running(self.deployment_id), 0.0, False
+        loss, criticality, horizon = expect.loss, self.criticality, self.horizon
+        for at, (_, key) in moved.items():
+            before = view.cover(at[0], at[1], running[at][1])
+            after = view.cover(at[0], at[1], key)
+            held = self.held.get(at, {})
+            for aid, row in held.items():
+                if aid not in after:
+                    total += loss(criticality, view.advisory(aid), row["fix_by"], horizon)
+            if after - before:
+                for aid in after - before:
+                    advisory = view.advisory(aid)
+                    total -= OPEN_SCALE * loss(
+                        criticality, advisory, day + fix_days(advisory["severity"]), horizon)
+            if PENDING_COST and not waiting:
+                for aid in held:
+                    if aid in after and day - view.advisory(aid)["published_day"] <= PENDING_DAYS \
+                            and not any(k > running[at][1] and aid not in c
+                                        for k, _, c in view.candidates(*at)):
+                        waiting = True
+                        break
+        return total, waiting
+
+
+class _Bundle:  # pylint: disable=too-few-public-methods
+    """A set of one deployment's upgrades that leaves every requirement holding."""
+
+    __slots__ = ("moved", "deployment_id", "gain", "waiting", "shared", "plain", "pair")
+
+    def __init__(self, site: _Site, moved: dict):
+        self.moved, self.deployment_id = moved, site.deployment_id
+        self.gain, self.waiting = site.worth(moved)
+        shared, plain = [], 0
+        for at, (_, key) in moved.items():
+            if at[0] in SHARED:
+                shared.append((at[0], at[1], key))
+            else:
+                plain += 1
+        shared.sort()
+        self.shared, self.plain = tuple(shared), plain
+        self.pair = tuple(sorted(moved)) if len(moved) > 1 else tuple(moved)
+
+
+def _bundles(view: _View, sites: dict) -> list[_Bundle]:
+    """Every bundle worth looking at: for each deployment, each package with open exposures and
+    each version that closes some of them, the sets that make the move legal."""
+    found, seen = [], set()
+    for deployment_id in sorted(sites):
+        site = sites[deployment_id]
+        running = view.running(deployment_id)
+        for at in sorted(site.held):
+            if at not in running:
+                continue
+            above = running[at][1]
+            held = site.held[at]
+            for key, text, after in view.candidates(*at):
+                if key <= above or all(aid in after for aid in held):
+                    continue                              # not newer, or closes nothing
+                start = {at: (text, key)}
+                if view.violation(deployment_id, start) is None:
+                    sets = [start]                    # nothing it needs is missing: no mending
+                else:
+                    sets = view.solutions(deployment_id, {}, start, branch=BRANCH,
+                                          limit=MAX_BUNDLE, nodes=NODES, keep=PER_START)
+                for moved in sets:
+                    mark = (deployment_id, frozenset((p, pair[1]) for p, pair in moved.items()))
+                    if mark not in seen:
+                        seen.add(mark)
+                        found.append(_Bundle(site, moved))
     return found
 
 
-def _select(members: list[_Member], slots: int, mu: float) -> tuple[list[tuple], float]:
-    """Greedy choice of actions by saving per slot: ("plain", member, key, text) or ("group",
-    ecosystem, package, key, text, members). `mu` is the worth of a slot already known, which an
-    upgrade that will need repeating pays for. Returns the actions and the worth of the last
-    slot filled while savings were positive."""
-    penalty = {}
-    for member in members:
-        share = PENDING_SHARE if member.ecosystem in SHARED else 1.0
-        penalty[id(member)] = PENDING_COST * mu / share if member.waiting else 0.0
-    plain = sorted((m for m in members if m.ecosystem not in SHARED),
-                   key=lambda m: (m.deployment_id, m.ecosystem, m.package))
-    packages: dict[tuple, list[_Member]] = {}
-    for member in members:
-        if member.ecosystem in SHARED:
-            packages.setdefault((member.ecosystem, member.package), []).append(member)
-    taken: set[int] = set()
-    actions, cost, last = [], 0, 0.0
-    shared_keys: set[tuple] = set()               # (ecosystem, package, key) already in the plan
-    cache: dict[tuple, tuple | None] = {}
-    floor = 0.0                                   # members whose saving is not above it wait
+def _select(view: _View, bundles: list[_Bundle], slots: int, mu: float) -> tuple[list, float]:
+    """Greedy choice of bundles by saving per slot. A shared slot not yet paid for costs the
+    reciprocal of the number of bundles that use it (it will be shared); once paid it is free.
+    `mu` is the worth of a slot already known, which an upgrade that will need repeating pays for.
+    Returns the chosen bundles and the saving per slot of the last slot filled while savings were
+    positive."""
+    users: dict[tuple, int] = {}
+    for bundle in bundles:
+        for key in bundle.shared:
+            users[key] = users.get(key, 0) + 1
+    owners: dict[tuple, list[int]] = {}
+    for number, bundle in enumerate(bundles):
+        for key in bundle.shared:
+            owners.setdefault(key, []).append(number)
+    paid: set[tuple] = set()
+    plan_sets: dict[str, dict] = {}
+    chosen, used, last = [], 0, 0.0
+    stamp = [0] * len(bundles)
+    dead = [False] * len(bundles)
 
-    def best_group(at: tuple):
-        """The most valuable version for the package's members still to act: (value, key, text,
-        members)."""
-        found = None
-        stock = [m for m in packages[at] if id(m) not in taken]
-        for key in sorted({k for m in stock for k in m.gains}, reverse=True):
-            chosen = [m for m in stock
-                      if key in m.gains and m.gains[key][0] - penalty[id(m)] > floor]
-            if not chosen:
-                continue
-            value = sum(m.gains[key][0] - penalty[id(m)] for m in chosen)
-            text = chosen[0].gains[key][1]
-            if found is None or value > found[0]:
-                found = (value, key, text, chosen)
-        return found
+    def adjusted(bundle: _Bundle) -> float:
+        penalty = 0.0
+        if bundle.waiting and mu:
+            share = 1.0 / PENDING_SHARE if bundle.shared and not bundle.plain else 1.0
+            penalty = PENDING_COST * mu * share
+        return bundle.gain - penalty
 
-    singles = []
-    for member in plain:
-        pick = member.best(penalty[id(member)])
-        if pick:
-            singles.append((-pick[0], member.deployment_id, member.ecosystem, member.package,
-                            member, pick[1], pick[2]))
-    singles.sort(key=lambda row: row[:4])
-    ahead = [0]                                    # next single to look at (taken ones are gone)
+    def estimate(bundle: _Bundle) -> float:
+        return bundle.plain + sum(1.0 / users[key] for key in bundle.shared if key not in paid)
 
-    def best_plain():
-        """The most valuable plain upgrade above the floor, or None."""
-        if ahead[0] < len(singles) and -singles[ahead[0]][0] > floor:
-            row = singles[ahead[0]]
-            return (-row[0], row[4], row[5], row[6])
-        return None
+    def cost(bundle: _Bundle) -> int:
+        return bundle.plain + sum(1 for key in bundle.shared if key not in paid)
+
+    def entry(number: int, floor: float):
+        bundle = bundles[number]
+        value = adjusted(bundle)
+        if value <= floor:
+            return None
+        spend = estimate(bundle)
+        density = math.inf if spend == 0 else value / spend
+        return (-density, -value, bundle.deployment_id, bundle.pair, number, stamp[number])
+
+    def consistent(bundle: _Bundle) -> bool:
+        have = plan_sets.get(bundle.deployment_id, {})
+        for at, pair in bundle.moved.items():
+            if at in have and have[at][1] != pair[1]:
+                return False
+        extra = {at: pair for at, pair in bundle.moved.items() if at not in have}
+        if not extra:
+            return False                                   # nothing new
+        return view.violation(bundle.deployment_id, {**have, **extra}) is None
 
     for floor in (0.0, -math.inf):
-        cache.clear()
-        while cost < slots:
-            best = None
-            for at in packages:
-                if at not in cache or (cache[at] is not None and any(
-                        id(m) in taken for m in cache[at][3])):
-                    cache[at] = best_group(at)
-                got = cache[at]
-                if got and (best is None or got[0] > best[0][0]):
-                    best = (got, at)
-            single = best_plain()
-            if best is None and single is None:
+        heap = []
+        for number in range(len(bundles)):
+            if not dead[number]:
+                stamp[number] += 1
+                row = entry(number, floor)
+                if row:
+                    heap.append(row)
+        heapq.heapify(heap)
+        while heap and used < slots:
+            density, _, _, _, number, mark = heapq.heappop(heap)
+            if dead[number] or mark != stamp[number]:
+                continue
+            bundle = bundles[number]
+            spend = cost(bundle)
+            if used + spend > slots or not consistent(bundle):
+                continue
+            dead[number] = True
+            plan_sets.setdefault(bundle.deployment_id, {}).update(bundle.moved)
+            chosen.append(bundle)
+            fresh = [key for key in bundle.shared if key not in paid]
+            paid.update(fresh)
+            used += spend
+            if floor == 0.0 and spend:
+                last = -density if density != -math.inf else last
+            for key in fresh:                            # their other users get cheaper
+                for other in owners[key]:
+                    if not dead[other]:
+                        stamp[other] += 1
+                        row = entry(other, floor)
+                        if row:
+                            heapq.heappush(heap, row)
+    return chosen, last
+
+
+def _riders(view: _View, plan_sets: dict, slots_used: _Slots) -> None:
+    """Free upgrades on slots already in the plan: any other deployment that may be upgraded today
+    and runs an older version of a package the plan upgrades to a version, when the upgrade leaves
+    its requirements holding and opens no exposure it is not already in."""
+    for group in sorted(slots_used.groups):
+        ecosystem, package, key = group
+        at = (ecosystem, package)
+        text = next(t for k, t in view.versions(*at) if k == key)
+        after = view.cover(ecosystem, package, key)
+        for deployment_id in sorted(view.deployments):
+            running = view.running(deployment_id).get(at)
+            have = plan_sets.get(deployment_id, {})
+            if running is None or at in have or not view.ready(deployment_id) \
+                    or running[1] >= key or not after <= view.cover(ecosystem, package, running[1]):
+                continue
+            if view.violation(deployment_id, {**have, at: (text, key)}) is None:
+                plan_sets.setdefault(deployment_id, {})[at] = (text, key)
+
+
+def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
+    """Rule 4: while slots are left, add any set of one deployment's upgrades that closes an open
+    exposure and fits. The search is exhaustive (each package moves at most once, sets that take
+    more than the slots left are dropped), as the rule is."""
+    budget = [FILL_NODES]
+    ranked = sorted((-view.exposure_weight(row), row["deployment_id"], row["advisory_id"],
+                     (row["ecosystem"], row["package"]))
+                    for row in view.exposures if view.ready(row["deployment_id"]))
+    tried: dict[int, tuple] = {}
+    progress = True
+    while progress and taken.used < slots and budget[0] > 0:
+        progress = False
+        for number, (_, deployment_id, advisory_id, at) in enumerate(ranked):
+            have = plan_sets.get(deployment_id, {})
+            stamp = (len(have), len(taken.groups))
+            if at in have or tried.get(number) == stamp:
+                continue
+            tried[number] = stamp
+            above = view.running(deployment_id)[at][1]
+            parsed = view.parsed(at[0], view.advisory(advisory_id))
+            for key, text in reversed(view.versions(*at)):
+                if key <= above or covers(parsed, key):
+                    continue
+                if taken.used + taken.price({at: (text, key)}) > slots:
+                    continue
+                found = view.solutions(
+                    deployment_id, have, {at: (text, key)}, branch=None, limit=None,
+                    nodes=budget, keep=1,
+                    fits=lambda extra: taken.used + taken.price(extra) <= slots)
+                if found:
+                    taken.add(found[0])
+                    plan_sets.setdefault(deployment_id, {}).update(found[0])
+                    progress = True
+                    break
+            if progress or budget[0] <= 0:
                 break
-            before = cost
-            if single is not None and (best is None or single[0] > best[0][0]):
-                value, member, key, text = single
-                ahead[0] += 1
-                taken.add(id(member))
-                actions.append(("plain", member, key, text))
-                cost += 1
-            else:
-                (value, key, text, chosen), (ecosystem, package) = best
-                taken.update(id(m) for m in chosen)
-                actions.append(("group", ecosystem, package, key, text, chosen))
-                if (ecosystem, package, key) not in shared_keys:      # joining one is free
-                    shared_keys.add((ecosystem, package, key))
-                    cost += 1
-            if floor == 0.0 and cost > before:
-                last = value
-    return actions, last
 
 
 def plan_best(fleet, day: int, slots: int) -> list[dict]:
     """Best policy: see the module docstring."""
-    view = _View(fleet, day)
-    members = _members(view, day)
-    actions, mu = _select(members, slots, 0.0)
-    if PENDING_COST and any(m.waiting for m in members):
-        actions, _ = _select(members, slots, mu)
-    upgrades = []
-    for action in actions:
-        if action[0] == "plain":
-            _, member, _, text = action
-            upgrades.append({"deployment_id": member.deployment_id,
-                             "ecosystem": member.ecosystem, "package": member.package,
-                             "version": text})
-        else:
-            _, ecosystem, package, _, text, chosen = action
-            for member in sorted(chosen, key=lambda m: m.deployment_id):
-                upgrades.append({"deployment_id": member.deployment_id, "ecosystem": ecosystem,
-                                 "package": package, "version": text})
+    view, expect = _View(fleet, day), _Expect(day)
+    sites = {deployment_id: _Site(view, expect, deployment_id)
+             for deployment_id in sorted({r["deployment_id"] for r in view.exposures})
+             if view.ready(deployment_id)}
+    bundles = _bundles(view, sites)
+    chosen, mu = _select(view, bundles, slots, 0.0)
+    if PENDING_COST and any(b.waiting for b in bundles):
+        chosen, _ = _select(view, bundles, slots, mu)
+    plan_sets: dict[str, dict] = {}
+    taken = _Slots()
+    for bundle in chosen:
+        have = plan_sets.setdefault(bundle.deployment_id, {})
+        extra = {at: pair for at, pair in bundle.moved.items() if at not in have}
+        taken.add(extra)
+        have.update(extra)
     if PROACTIVE:
-        upgrades.extend(_riders(view, actions, upgrades))
-    return upgrades
+        _riders(view, plan_sets, taken)
+    _fill(view, plan_sets, taken, slots)
+    for deployment_id in [d for d, moved in plan_sets.items()           # a safety net
+                          if view.violation(d, moved) is not None]:
+        del plan_sets[deployment_id]
+    return _upgrades(plan_sets)
