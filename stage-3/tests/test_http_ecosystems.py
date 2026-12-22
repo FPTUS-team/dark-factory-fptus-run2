@@ -1,5 +1,5 @@
 """Stage-2 HTTP contract tests: ecosystems, yanks, freezes, plans counted in slots, and the
-import of a stage-1 export.  Same plumbing as test_http_contract.py (port 8201, fresh state per
+import of a stage-1 export.  Same plumbing as test_http_contract.py (a free port, fresh state per
 test); skipped while the server is not in the tree."""
 from __future__ import annotations
 
@@ -692,7 +692,6 @@ def test_a_randomised_world_obeys_the_plan_rules(api):
 
 # ------------------------------------------------------------- a stage-1 export, imported
 STAGE_1 = STAGE.parent / "stage-1"
-PORT_STAGE_1 = 8205
 
 
 def strip_plain(value):
@@ -709,7 +708,7 @@ def strip_plain(value):
 def stage_1():
     if not (STAGE_1 / "app" / "server.py").exists():
         pytest.skip("stage-1/ is not beside stage-2/")
-    srv = Server(PORT_STAGE_1)
+    srv = Server()
     srv.start(cwd=STAGE_1)
     handle = Api(srv)
     handle.reset()
