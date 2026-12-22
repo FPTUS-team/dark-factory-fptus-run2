@@ -150,7 +150,13 @@ class _View:
         does not say."""
         if self._made is None:
             found = getattr(self.fleet, "plans_made", None)
-            self._made = (found() if found else None) or {}
+            if found is None:
+                self._made = {}
+            else:
+                try:                          # only the plans that can still be outstanding
+                    self._made = found(since=self.day - LATE_DAYS) or {}
+                except TypeError:             # a fleet that returns every plan
+                    self._made = found() or {}
         return self._made
 
     def outstanding(self) -> dict:
