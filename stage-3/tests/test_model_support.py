@@ -51,8 +51,75 @@ def slots_used(upgrades):
     return plain + len(shared)
 
 
+def broken(fleet, deployment, upgrades, deps=None):
+    """The first requirement on or of a package the plan moves on `deployment` that does not
+    hold once its upgrades are carried out together, or None."""
+    deps = deps or {d["deployment_id"]: d for d in fleet.planning_deployments()}
+    running = dict(deps[deployment]["packages"])
+    moved = set()
+    for u in upgrades:
+        if u["deployment_id"] == deployment:
+            pkg = (u.get("ecosystem", "plain"), u["package"])
+            running[pkg] = u["version"]
+            moved.add(pkg)
+    for pkg, text in running.items():
+        for r in fleet.requires_of(pkg[0], pkg[1], text):
+            need = (pkg[0], r["package"])
+            if (pkg in moved or need in moved) and \
+                    not Fleet.holds(pkg[0], running.get(need), r["range"]):
+                return pkg, text, need, r["range"]
+    return None
+
+
+def closing_set(fleet, deps, row, slots, upgrades, done):
+    """A set of upgrades of one deployment that rule 3 lets join the plan, moving the exposed
+    package out of the advisory's ranges, or None.  Exact: a requirement left broken is mended by
+    moving the required package into its range or the requiring one to any newer release."""
+    dep = row["deployment_id"]
+    running = deps[dep]["packages"]
+    key = (row["ecosystem"], row["package"])
+    ranges = fleet.advisory_record(row["advisory_id"])["ranges"]
+
+    def newer(pkg):
+        if pkg not in running or (dep, pkg) in done:
+            return []
+        return [t for t in fleet.installable(*pkg)
+                if versions.key(pkg[0], running[pkg]) < versions.key(pkg[0], t)]
+
+    seen = set()
+
+    def search(chosen):
+        mark = frozenset(chosen.items())
+        if mark in seen:
+            return None
+        seen.add(mark)
+        extra = [{"deployment_id": dep, "ecosystem": p[0], "package": p[1], "version": t}
+                 for p, t in chosen.items()]
+        if slots_used(upgrades + extra) > slots:
+            return None
+        problem = broken(fleet, dep, upgrades + extra, deps)
+        if problem is None:
+            return extra
+        holder, _, need, wanted = problem
+        options = [(need, t) for t in newer(need)
+                   if need not in chosen and Fleet.holds(need[0], t, wanted)]
+        options += [(holder, t) for t in newer(holder) if holder not in chosen]
+        for pkg, t in options:
+            found = search({**chosen, pkg: t})
+            if found:
+                return found
+        return None
+
+    for t in newer(key):
+        if not versions.inside(key[0], t, ranges):
+            found = search({key: t})
+            if found:
+                return found
+    return None
+
+
 def violations(fleet, day, slots, upgrades):
-    """Rules 3 and 4 of the stage-2 spec, checked against the fleet's current state."""
+    """Rules 3 and 4 of the stage-3 spec, checked against the fleet's current state."""
     bad = []
     deps = {d["deployment_id"]: d for d in fleet.planning_deployments()}
     seen = set()
@@ -79,22 +146,19 @@ def violations(fleet, day, slots, upgrades):
             bad.append(f"not released, or yanked {u}")
         elif versions.key(eco, u["version"]) <= versions.key(eco, running):
             bad.append(f"not newer {u}")
-    used = slots_used(upgrades)
-    if used < slots:
-        have = {(u.get("ecosystem", "plain"), u["package"],
-                 versions.key(u.get("ecosystem", "plain"), u["version"])) for u in upgrades}
+    for dep in sorted({u["deployment_id"] for u in upgrades if u["deployment_id"] in deps}):
+        problem = broken(fleet, dep, upgrades, deps)
+        if problem:
+            bad.append(f"{dep}: {problem[0]} {problem[1]} requires {problem[2]} {problem[3]}")
+    if slots_used(upgrades) < slots:
         for row in fleet.open_exposures():
             d = deps[row["deployment_id"]]
-            eco, package = row["ecosystem"], row["package"]
+            pkg = (row["ecosystem"], row["package"])
             if day % 7 not in d["windows"] or fleet.frozen(row["deployment_id"], day) or \
-                    (row["deployment_id"], (eco, package)) in seen:
+                    (row["deployment_id"], pkg) in seen:
                 continue
-            ranges = fleet.advisory_record(row["advisory_id"])["ranges"]
-            for v in fleet.installable(eco, package):
-                if versions.key(eco, v) > versions.key(eco, row["version"]) and \
-                        not versions.inside(eco, v, ranges):
-                    cost = 0 if eco != "plain" and (eco, package, versions.key(eco, v)) in have \
-                        else 1
-                    if cost <= slots - used:
-                        bad.append(f"slot left with a closing upgrade {row['deployment_id']} {v}")
+            found = closing_set(fleet, deps, row, slots, upgrades, seen)
+            if found:
+                bad.append(f"slot left with a closing set {row['deployment_id']} "
+                           f"{[(u['package'], u['version']) for u in found]}")
     return bad
