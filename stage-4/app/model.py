@@ -486,11 +486,13 @@ class Fleet:
         self._plans[day] = {"day": day, "slots": slots, "upgrades": chosen, "seq": seq}
         return {"plan": {"day": day, "slots": slots, "upgrades": copy.deepcopy(chosen)}}
 
-    def plans_made(self):
-        """{day: {"upgrades": [...]}} of every plan made so far (a copy); filled again by a
-        restore and an import, so a plan after a restart sees what it saw before."""
-        return {day: {"upgrades": copy.deepcopy(p["upgrades"])}
-                for day, p in self._plans.items()}
+    def plans_made(self, since=None):
+        """{day: {"upgrades": [...]}} of the plans made so far (a copy), only those of a day
+        >= since when since is given; filled again by a restore and an import, so a plan after
+        a restart sees what it saw before. An upgrade holds four strings, so a copy of each
+        dict is a full copy (and much cheaper than a deep copy)."""
+        return {day: {"upgrades": [dict(u) for u in p["upgrades"]]}
+                for day, p in self._plans.items() if since is None or day >= since}
 
     # ------------------------------------------------------------ exposures by moment
     def _pk(self, ecosystem, text):

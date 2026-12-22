@@ -306,3 +306,19 @@ def test_plans_made_lists_the_plans_and_survives_a_snapshot():
     assert len(f.plans_made()[1]["upgrades"]) == size
     again = Fleet.restore(f.snapshot())
     assert again.plans_made() == f.plans_made()
+
+
+def test_plans_made_since_keeps_only_the_later_days():
+    f = exposed(libz_fleet())
+    f.plan(1, 2)
+    f.plan(3, 1)
+    f.plan(5, 1)
+    everything = f.plans_made()
+    assert sorted(f.plans_made(since=None)) == [1, 3, 5]
+    assert sorted(f.plans_made(since=3)) == [3, 5]
+    assert sorted(f.plans_made(since=4)) == [5]
+    assert f.plans_made(since=6) == {}
+    assert f.plans_made(since=-10) == everything
+    assert f.plans_made(since=3)[3] == everything[3]
+    f.plans_made(since=3)[5]["upgrades"].clear()           # still a copy
+    assert f.plans_made()[5] == everything[5]
