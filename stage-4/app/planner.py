@@ -533,8 +533,11 @@ class _View:
                 if fits is None or fits(child):
                     search(child, mark | {(at, key)})
 
-        if fits is None or fits(start):
-            search(dict(start), frozenset((at, pair[1]) for at, pair in start.items()))
+        try:
+            if fits is None or fits(start):
+                search(dict(start), frozenset((at, pair[1]) for at, pair in start.items()))
+        finally:
+            search = None            # the function names itself: a cycle that holds everything
         return found
 
 
