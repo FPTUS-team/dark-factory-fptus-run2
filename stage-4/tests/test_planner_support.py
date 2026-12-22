@@ -31,6 +31,9 @@ class FakeFleet:
         for _, a in sorted(self._advisories.items()):
             self._by_package.setdefault((a["ecosystem"], a["package"]), []).append(a)
 
+    def plans_made(self):
+        return {day: {"upgrades": list(plan["upgrades"])} for day, plan in self._plans.items()}
+
     def planning_deployments(self):
         return [self._deployments[k] for k in sorted(self._deployments)]
 

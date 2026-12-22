@@ -141,8 +141,17 @@ class _View:
         self._holders: dict[str, dict] = {}
         self._holders_any: dict[str, bool] = {}
         self._outstanding: dict | None = None
+        self._made: dict | None = None
         self._down: set | None = None
         self._by_deployment: dict[str, list] | None = None
+
+    def plans_made(self) -> dict:
+        """The plans the fleet has made so far, {day: {"upgrades": [...]}}; none for a fleet that
+        does not say."""
+        if self._made is None:
+            found = getattr(self.fleet, "plans_made", None)
+            self._made = (found() if found else None) or {}
+        return self._made
 
     def outstanding(self) -> dict:
         """{(deployment, package): (first day it was planned, newest version key planned)} for the
@@ -151,7 +160,7 @@ class _View:
         "Upgrades that fail")."""
         if self._outstanding is None:
             found: dict = {}
-            made = getattr(self.fleet, "_plans", None) or {}
+            made = self.plans_made()
             for plan_day in sorted(made):
                 if not self.day - LATE_DAYS <= plan_day < self.day:
                     continue
@@ -173,7 +182,7 @@ class _View:
         team is not carrying plans out (stage 4, "Upgrades that fail"), and may not for days."""
         if self._down is None:
             self._down = set()
-            made = getattr(self.fleet, "_plans", None) or {}
+            made = self.plans_made()
             before = [d for d in made if d < self.day]
             if before and DOWN_SCALE < 1.0:
                 last = max(before)
