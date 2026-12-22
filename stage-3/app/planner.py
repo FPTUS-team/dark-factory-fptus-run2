@@ -50,7 +50,7 @@ PER_START = 2            # bundles kept per (exposure, target version)
 NODES = 30               # search nodes per (exposure, target version) in the main search
 NEGATIVE_FILL = 0        # 1: bundles that lose value fill slots left over, best first (else by weight)
 MEMBERS = 4              # versions of one kind tried before giving up on a bundle
-FILL_NODES = 200000      # search nodes for the whole of the exhaustive fill (rule 4)
+FILL_NODES = 100000      # search nodes for the whole of the exhaustive fill (rule 4)
 
 
 @functools.lru_cache(maxsize=None)
