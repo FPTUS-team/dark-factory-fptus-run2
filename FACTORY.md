@@ -153,7 +153,7 @@ from the mandates to its closing commit.
   the room by builder-a). `340257c` (14:24) removed the 30 files and added `stage-3/.gitignore`;
   `stage-4/.gitignore` and the `tools/` ones exist too, but stage 1 and stage 2 have none, so their
   `__pycache__` folders show as untracked in every clone. The check that no `.pyc` is tracked
-  printed 0 at `41dadeb` (builder-a's report) and is listed in the verifier's ACCEPT at `41dadeb`.
+  printed 0 at `41dadeb` (builder-b's report) and is listed in the verifier's ACCEPT at `41dadeb`.
 - **A planner that broke a rule at full volume (stage 3).** The planner was builder-c's
   `0776872` (14:12); `9a66bab` (14:18) is only builder-c's tests of it. It passed its unit
   tests. builder-b's dense-world tests (`9899fc5`, whose subject says "red on the planner of
