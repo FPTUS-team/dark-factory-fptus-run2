@@ -1,12 +1,16 @@
-"""Stage-2 load test at the largest volume the spec allows.
+"""Stage-3 load test at the largest volume the spec allows.
 
-20 teams, 300 deployments, 100 packages (each in one of the four ecosystems), 3,000 releases,
-600 advisories, 30 packages per deployment, 180 days with a plan every day, yanks and freezes
-all along.  Drives a real `python -m app` over HTTP, keeps an independent model of the fleet
-(the four version orders, exposures, summary, the plan rules with shared slots, yanks and
-freezes) and checks every answer against it, records the slowest response per endpoint against
-the 1 s limit, fires 50 concurrent requests and checks every answer, then kills the service
-without a shutdown and times its start to the first healthy response (limit 60 s).
+20 teams, 300 deployments, 100 packages (each in one of the four ecosystems), 3,000 releases
+(about half of them requiring one to three packages of their ecosystem), 600 advisories, 30
+packages per deployment, 180 days with a plan every day, yanks and freezes all along.  Drives a
+real `python -m app` over HTTP, keeps an independent model of the fleet (the four version orders,
+requirements, `via`, exposures, summary, the plan rules with shared slots, requirements and the
+set-based rule 4, yanks and freezes) and checks every answer against it.  It records the end of
+every seventh day and later reads that day back with `as_of` (exposures, summary, deployments),
+also after the concurrent requests, after an export and import, and after a kill, each answer
+against 0.1 s.  It records the slowest response per endpoint against the 1 s limit, fires 50
+concurrent requests and checks every answer, then kills the service without a shutdown and times
+its start to the first healthy response (limit 60 s).
 
     python tools/stress.py [--port N] [--days 180] [--seed 1] [--url http://host:port]
 
@@ -38,6 +42,8 @@ STAGE = pathlib.Path(__file__).resolve().parent.parent
 FEED, SCANNER, OPS = "feed-token", "scanner-token", "ops-token"
 LIMIT, WARN = 1.0, 0.5
 RESET_LIMIT = 10.0
+AS_OF_LIMIT = 0.1
+RULE_4_SAMPLE = 120      # open exposures looked at for a closing set on most days
 START_LIMIT = 60.0
 ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 
@@ -297,7 +303,7 @@ class Oracle:
     A package is (ecosystem, name); a version is the text a release was written with."""
 
     def __init__(self, reset):
-        self.deps = {d["deployment_id"]: dict(d, running={}, freezes=[])
+        self.deps = {d["deployment_id"]: dict(d, running={}, freezes=[], last_scan=None)
                      for d in reset["deployments"]}
         self.released: dict[tuple, list[str]] = {}       # package -> texts, oldest first
         self.yanked: dict[tuple, set] = {}
@@ -305,15 +311,47 @@ class Oracle:
         self.by_pkg: dict[tuple, list[str]] = {}
         self.open: dict[tuple[str, str], list[int]] = {}
         self.day = 0
+        self.wants: dict[tuple, list] = {}               # (package, text) -> [(package, range)]
+        self.found: dict[tuple, list] = {}               # the same, found by version, cached
+        self.vias: dict[str, dict] = {}                  # deployment -> package -> names
+        self.ends: dict[int, dict] = {}                  # day -> what the end of it looked like
 
     # releases, yanks, freezes
     def knows(self, pkg, text):
         return any(same(pkg[0], text, t) for t in self.released.get(pkg, ()))
 
-    def release(self, pkg, text):
+    def release(self, pkg, text, requires=()):
         rows = self.released.setdefault(pkg, [])
         rows.append(text)
         rows.sort(key=lambda t: vkey(pkg[0], t))
+        self.wants[(pkg, text)] = [((pkg[0], r["package"]), r["range"]) for r in requires]
+
+    def needs(self, pkg, text):
+        """What the release of `pkg` that `text` is the same version as requires."""
+        if (pkg, text) not in self.found:
+            self.found[(pkg, text)] = next((w for (q, t), w in self.wants.items()
+                                            if q == pkg and same(pkg[0], t, text)), [])
+        return self.wants.get((pkg, text), self.found.get((pkg, text), []))
+
+    def top_levels(self, dep_id):
+        """For each package a deployment runs, the sorted names of the top-level packages that
+        reach it (a top-level package is one no other run package requires)."""
+        if dep_id not in self.vias:
+            running = self.deps[dep_id]["running"]
+            edges = {k: [n for n, _ in self.needs(k, v) if n in running]
+                     for k, v in running.items()}
+            required = {n for found in edges.values() for n in found}
+            via = {k: set() for k in running}
+            for top in sorted(set(running) - required):
+                seen, stack = set(), [top]
+                while stack:
+                    k = stack.pop()
+                    if k not in seen:
+                        seen.add(k)
+                        via[k].add(top[1])
+                        stack.extend(edges[k])
+            self.vias[dep_id] = {k: sorted(names) for k, names in via.items()}
+        return self.vias[dep_id]
 
     def yank(self, pkg, text):
         self.yanked.setdefault(pkg, set()).add(text)
@@ -341,6 +379,8 @@ class Oracle:
     def scan(self, dep_id, packages, day):
         d = self.deps[dep_id]
         d["running"] = dict(packages)
+        d["last_scan"] = day
+        self.vias.pop(dep_id, None)
         held = set()
         for pkg, ver in packages.items():
             for aid in self.by_pkg.get(pkg, ()):
@@ -376,21 +416,111 @@ class Oracle:
             a = self.adv[aid]
             if ecosystem is not None and a["ecosystem"] != ecosystem:
                 continue
+            key = (a["ecosystem"], a["package"])
             out.append({"deployment_id": dep_id, "advisory_id": aid, "ecosystem": a["ecosystem"],
-                        "package": a["package"],
-                        "version": self.deps[dep_id]["running"][(a["ecosystem"], a["package"])],
+                        "package": a["package"], "version": self.deps[dep_id]["running"][key],
+                        "via": self.top_levels(dep_id)[key],
                         "opened_day": opened, "fix_by": fix_by,
                         "exploited": a["exploited_day"] is not None,
                         "overdue": self.day > fix_by})
         return out
 
+    def freeze_day(self, day, watch):
+        """Remember what the end of `day` looks like, to be read back with as_of."""
+        self.ends[day] = {
+            "summary": self.summary(), "rows": self.rows(),
+            "deployments": {dep_id: self.deployment(dep_id) for dep_id in watch}}
+
+    def deployment(self, dep_id):
+        d = self.deps[dep_id]
+        return {"deployment_id": dep_id, "team_id": d["team_id"], "criticality": d["criticality"],
+                "windows": list(d["windows"]), "packages": self.deployment_packages(dep_id),
+                "last_scan_day": d["last_scan"]}
+
     def deployment_packages(self, dep_id):
         return [{"ecosystem": e, "package": p, "version": v}
                 for (e, p), v in sorted(self.deps[dep_id]["running"].items())]
 
-    def plan_problems(self, day, slots, upgrades):
+    # ---- the plan: rules 1 to 4 of stage 3
+    @staticmethod
+    def cost(upgrades):
+        """A plain upgrade takes a slot of its own; upgrades of one package of another ecosystem
+        to one version share one."""
+        plain, shared = 0, set()
+        for u in upgrades:
+            if u["ecosystem"] == "plain":
+                plain += 1
+            else:
+                shared.add((u["ecosystem"], u["package"], u["version"]))
+        return plain + len(shared)
+
+    def broken(self, dep_id, upgrades):
+        """The first requirement on or of a package the upgrades move on a deployment that does
+        not hold once they are carried out together, or None."""
+        running = dict(self.deps[dep_id]["running"])
+        moved = set()
+        for u in upgrades:
+            if u["deployment_id"] == dep_id:
+                key = (u["ecosystem"], u["package"])
+                running[key] = u["version"]
+                moved.add(key)
+        if not moved:
+            return None
+        for key, v in running.items():
+            for need, wanted in self.needs(key, v):
+                if (key in moved or need in moved) and not (
+                        running.get(need) is not None and inside(need[0], running[need], [wanted])):
+                    return key, v, need, wanted
+        return None
+
+    def closing_set(self, dep_id, key, ranges, upgrades, slots, done):
+        """A set of upgrades of one deployment that rule 3 lets join the plan, moving `key` out
+        of the advisory's ranges, or None.  Exact: a requirement left broken is mended by moving
+        the required package into its range or the requiring one to any newer release, each
+        package at most once."""
+        running = self.deps[dep_id]["running"]
+
+        def newer(pkg):
+            if pkg not in running or (dep_id, pkg) in done:
+                return []
+            return [t for t in self.installable(pkg) if vkey(pkg[0], running[pkg]) < vkey(pkg[0], t)]
+
+        seen = set()
+
+        def search(chosen):
+            mark = frozenset(chosen.items())
+            if mark in seen:
+                return None
+            seen.add(mark)
+            extra = [{"deployment_id": dep_id, "ecosystem": p[0], "package": p[1], "version": t}
+                     for p, t in chosen.items()]
+            if self.cost(upgrades + extra) > slots:
+                return None
+            problem = self.broken(dep_id, upgrades + extra)
+            if problem is None:
+                return extra
+            holder, _, need, wanted = problem
+            options = [(need, t) for t in newer(need)
+                       if need not in chosen and inside(need[0], t, [wanted])]
+            options += [(holder, t) for t in newer(holder) if holder not in chosen]
+            for pkg, t in options:
+                found = search({**chosen, pkg: t})
+                if found:
+                    return found
+            return None
+
+        for t in newer(key):
+            if not inside(key[0], t, ranges):
+                found = search({key: t})
+                if found:
+                    return found
+        return None
+
+    def plan_problems(self, day, slots, upgrades, rng=None, sample=None):
+        """What is wrong with a plan.  Rule 4 looks at every open exposure when `sample` is None,
+        else at that many of them."""
         bad = []
-        seen, shared, used = set(), set(), 0
+        seen = set()
         for u in upgrades:
             eco = u.get("ecosystem")
             pkg = (eco, u["package"])
@@ -398,11 +528,6 @@ class Oracle:
             if eco not in ECOSYSTEMS:
                 bad.append(f"no ecosystem {u}")
                 continue
-            if eco == "plain":
-                used += 1
-            elif (pkg, u["version"]) not in shared:
-                shared.add((pkg, u["version"]))
-                used += 1
             if d is None:
                 bad.append(f"unknown deployment {u}")
                 continue
@@ -420,27 +545,34 @@ class Oracle:
                 bad.append(f"not released, or yanked {u}")
             elif not vkey(eco, have) < vkey(eco, u["version"]):
                 bad.append(f"not newer {u}")
+        if any(u.get("ecosystem") not in ECOSYSTEMS or u["deployment_id"] not in self.deps
+               for u in upgrades):
+            return bad
+        used = self.cost(upgrades)
         if used > slots:
             bad.append(f"{used} slots used of {slots}")
+        for dep_id in sorted({u["deployment_id"] for u in upgrades}):
+            problem = self.broken(dep_id, upgrades)
+            if problem:
+                key, v, need, wanted = problem
+                bad.append(f"{dep_id}: {key} {v} requires {need} in {wanted}, which would "
+                           f"run {self.deps[dep_id]['running'].get(need)} or the version moved to")
         if used < slots:
-            for (dep_id, aid) in self.open:
+            keys = sorted(self.open)
+            if sample is not None and len(keys) > sample:
+                keys = rng.sample(keys, sample)
+            for dep_id, aid in keys:
                 d = self.deps[dep_id]
                 a = self.adv[aid]
                 pkg = (a["ecosystem"], a["package"])
                 if day % 7 not in d["windows"] or self.frozen(dep_id, day) or \
                         (dep_id, pkg) in seen:
                     continue
-                have = d["running"][pkg]
-                for v in self.installable(pkg):
-                    if vkey(pkg[0], have) < vkey(pkg[0], v) and \
-                            not inside(pkg[0], v, a["ranges"]):
-                        cost = 0 if pkg[0] != "plain" and (pkg, v) in shared else 1
-                        if cost <= slots - used:
-                            bad.append(f"slots left but {dep_id} {pkg}->{v} would close {aid}")
-                            break
-                else:
-                    continue
-                break
+                found = self.closing_set(dep_id, pkg, a["ranges"], upgrades, slots, seen)
+                if found:
+                    bad.append(f"slots left but {dep_id} could close {aid} with "
+                               f"{[(u['package'], u['version']) for u in found]}")
+                    break
         return bad
 
 
@@ -463,11 +595,12 @@ def check(label, got, want):
 
 def all_exposures(cl, token=OPS, **params):
     rows, after = [], None
+    label = "GET /exposures?as_of" if "as_of" in params else "GET /exposures"
     while True:
         p = {"limit": 500, **params, **({"after": after} if after else {})}
-        status, body = cl.call("GET /exposures", "GET", "/exposures", token, params=p)
+        status, body = cl.call(label, "GET", "/exposures", token, params=p)
         if status != 200:
-            fail(f"GET /exposures answered {status}")
+            fail(f"{label} answered {status}")
             return rows
         rows += body["exposures"]
         if not body["has_more"]:
@@ -489,6 +622,40 @@ def verify_state(cl, model, where, deep=True):
         for eco in ECOSYSTEMS:
             check(f"{where}: exposures of {eco}", all_exposures(cl, ecosystem=eco),
                   model.rows(eco))
+
+
+def verify_past(cl, model, days, where, deep=True):
+    """Read the end of each of `days` back with as_of and compare it with what was recorded then."""
+    for day in days:
+        snap = model.ends[day]
+        status, body = cl.call("GET /summary?as_of", "GET", "/summary", OPS, params={"as_of": day})
+        check(f"{where}: summary as_of {day}", body, snap["summary"])
+        got = all_exposures(cl, as_of=day)
+        if got != snap["rows"]:
+            extra = [r for r in got if r not in snap["rows"]][:2]
+            missing = [r for r in snap["rows"] if r not in got][:2]
+            fail(f"{where}: as_of {day}: {len(got)} exposures listed, {len(snap['rows'])} "
+                 f"expected; unexpected {extra} missing {missing}")
+        for dep_id, want in list(snap["deployments"].items())[:None if deep else 4]:
+            status, body = cl.call("GET /deployments/{id}?as_of", "GET",
+                                   f"/deployments/{dep_id}", OPS, params={"as_of": day})
+            check(f"{where}: deployment {dep_id} as_of {day}", body and body.get("deployment"),
+                  want)
+        if deep and snap["rows"]:
+            eco = snap["rows"][len(snap["rows"]) // 2]["ecosystem"]
+            check(f"{where}: as_of {day} exposures of {eco}", all_exposures(cl, as_of=day,
+                                                                           ecosystem=eco),
+                  [r for r in snap["rows"] if r["ecosystem"] == eco])
+
+
+def refused_as_of(cl, highest):
+    """Values as_of does not take: 422 validation_failed, on all three endpoints."""
+    for path in ("/exposures", "/summary", "/deployments/dep-000"):
+        for value in (-1, highest + 1, highest + 1000, "x", "1.5", "", "1e2", "03x", "0x3"):
+            status, body = cl.call(f"GET {path}?as_of (refused)", "GET", path, OPS,
+                                   params={"as_of": value})
+            check(f"as_of={value!r} on {path}", (status, body and body["error"]["code"]),
+                  (422, "validation_failed"))
 
 
 def entry(eco, pkg, version, explicit=False):
@@ -541,15 +708,48 @@ def main() -> int:
                 if any(same(p[0], v, w) for w in known[p]):
                     continue
                 known[p].append(v)
+        # half of the packages require one to three others of their ecosystem; mostly ones
+        # earlier in the list, now and then a later one, so there are cycles too
+        base: dict = {}
+        for p in packages:
+            peers = [q for q in packages if q[0] == p[0] and q != p]
+            mine = [q for q in peers if packages.index(q) < packages.index(p)]
+            pool = mine if mine and rng.random() < 0.92 else peers
+            base[p] = rng.sample(pool, rng.randint(1, min(3, len(pool)))) \
+                if rng.random() < 0.5 else []
+
+        def make_requires(p):
+            out = []
+            for q in base[p]:
+                if rng.random() < 0.1:
+                    continue
+                vs = sorted(known[q], key=lambda t: vkey(q[0], t))
+                a, b = sorted(rng.sample(vs, 2), key=lambda t: vkey(q[0], t))
+                out.append({"package": q[1],
+                            "range": {"introduced": None if rng.random() < 0.25 else a,
+                                      "fixed": None if rng.random() < 0.2 else b}})
+            return out
+
+        reqs = {(p, v): make_requires(p) for p in packages for v in known[p]}
+        sent = {"releases": 0, "with requires": 0}
+
+        def release_body(p, v, day):
+            body = entry_release(p, v, day, rng)
+            body["requires"] = reqs[(p, v)]
+            sent["releases"] += 1
+            sent["with requires"] += bool(reqs[(p, v)])
+            return body
+
         for p in packages:
             for j, v in enumerate(known[p]):
                 if j < 15:
-                    status, got = feed("/releases", entry_release(p, v, 0, rng))
+                    status, got = feed("/releases", release_body(p, v, 0))
                     check("release", status, 201)
                     if status == 201:
                         check("release answer", got["release"],
-                              {"ecosystem": p[0], "package": p[1], "version": v, "day": 0})
-                    model.release(p, v)
+                              {"ecosystem": p[0], "package": p[1], "version": v, "day": 0,
+                               "requires": reqs[(p, v)]})
+                    model.release(p, v, reqs[(p, v)])
                 else:
                     later.setdefault(p, []).append(v)
         schedule = {d: [] for d in range(args.days)}
@@ -580,21 +780,38 @@ def main() -> int:
             day = 0 if i < 100 else rng.randrange(args.days)
             adv_schedule[day].append(i)
 
-        # --- initial scans on day 0: 30 packages each
+        # --- initial scans on day 0: 30 packages each, most with what they require
+        def initial_running():
+            first = rng.sample(packages, 18)
+            running = {p: rng.choice(model.released[p]) for p in first}
+            for p in first:
+                for q, wanted in model.needs(p, running[p]):
+                    if q not in running and len(running) < 30 and rng.random() < 0.85:
+                        fits = [t for t in model.released[q] if inside(q[0], t, [wanted])]
+                        if fits:
+                            running[q] = rng.choice(fits)
+            while len(running) < 30:
+                q = rng.choice(packages)
+                if q not in running:
+                    running[q] = rng.choice(model.released[q])
+            return running
+
         for dep_id in model.deps:
-            running = {p: rng.choice(model.released[p]) for p in rng.sample(packages, 30)}
-            scan(cl, model, dep_id, running, 0, rng)
+            scan(cl, model, dep_id, initial_running(), 0, rng)
 
         ids = sorted(model.deps)
+        watch = rng.sample(ids, 12)
         exploitable: list[str] = []
         plans_made = 0
         yank_log, freeze_log = [], []
         for day in range(args.days):
             model.day = day
             for p, v in schedule[day]:
-                status, _ = feed("/releases", entry_release(p, v, day, rng))
+                status, got = feed("/releases", release_body(p, v, day))
                 check("release", status, 201)
-                model.release(p, v)
+                if status == 201:
+                    check("release answer", got["release"].get("requires"), reqs[(p, v)])
+                model.release(p, v, reqs[(p, v)])
             # the same version written another way is the same release
             if rng.random() < 0.25:
                 p = rng.choice(packages)
@@ -688,7 +905,9 @@ def main() -> int:
                 plans_made += 1
                 plan = got["plan"]
                 check("plan header", (plan["day"], plan["slots"]), (day, slots))
-                problems = model.plan_problems(day, slots, plan["upgrades"])
+                whole = day % 45 == 44 or day == args.days - 1
+                problems = model.plan_problems(day, slots, plan["upgrades"], rng,
+                                               None if whole else RULE_4_SAMPLE)
                 if problems:
                     fail(f"plan of day {day} (slots {slots}): {problems[:3]}")
                 # the teams carry the upgrades out; the scanner reports each deployment
@@ -700,10 +919,15 @@ def main() -> int:
                     if dep_id in model.deps and all(k[0] in ECOSYSTEMS for k in ups):
                         running = {**model.deps[dep_id]["running"], **ups}
                         scan(cl, model, dep_id, running, day, rng)
+            if day % 7 == 6 or day == args.days - 1:
+                model.freeze_day(day, watch + rng.sample(ids, 3))
             if day % 20 == 19 or day == args.days - 1:
                 verify_state(cl, model, f"day {day}", deep=day % 60 == 59 or day == args.days - 1)
+                before = sorted(d for d in model.ends if d < day)
+                verify_past(cl, model, rng.sample(before, min(2, len(before))), f"day {day}",
+                            deep=False)
                 print(f"day {day}: {len(model.open)} open exposures, "
-                      f"risk {model.summary()['risk']}", flush=True)
+                      f"risk {model.summary()['risk']}, {len(model.ends)} days kept", flush=True)
 
         # --- reads at full size
         for dep_id in rng.sample(ids, 30):
@@ -712,7 +936,7 @@ def main() -> int:
             want = {"deployment_id": dep_id, "team_id": d["team_id"],
                     "criticality": d["criticality"], "windows": d["windows"],
                     "packages": model.deployment_packages(dep_id),
-                    "last_scan_day": got["deployment"]["last_scan_day"] if got else None}
+                    "last_scan_day": model.deps[dep_id]["last_scan"]}
             check(f"deployment {dep_id}", got and got["deployment"], want)
         for dep_id in rng.sample(ids, 20):
             team = model.deps[dep_id]["team_id"]
@@ -852,6 +1076,14 @@ def main() -> int:
             for dep_id, running, _ in outcomes:
                 model.scan(dep_id, running, day)
         verify_state(cl, model, "after the concurrent requests")
+        stored = sorted(model.ends)
+        verify_past(cl, model, stored, "after the concurrent requests", deep=False)
+        status, got = cl.call("GET /summary?as_of", "GET", "/summary", OPS,
+                              params={"as_of": args.days})
+        check("as_of the highest day is now", got, model.summary())
+        check("as_of the highest day lists now", all_exposures(cl, as_of=args.days),
+              model.rows())
+        refused_as_of(cl, args.days)
 
         # --- the export/import round trip at full size
         status, doc = cl.call("GET /_test/export", "GET", "/_test/export")
@@ -860,6 +1092,7 @@ def main() -> int:
         status, _ = cl.call("POST /_test/import", "POST", "/_test/import", body=doc)
         check("import status", status, 204)
         verify_state(cl, model, "after export and import")
+        verify_past(cl, model, stored[::3] + stored[-2:], "after export and import")
 
         # --- kill without a shutdown, time the start
         before = (cl.call("GET /summary", "GET", "/summary", OPS)[1], all_exposures(cl))
@@ -871,6 +1104,7 @@ def main() -> int:
             cl = Client(svc.url)
             after = (cl.call("GET /summary", "GET", "/summary", OPS)[1], all_exposures(cl))
             check("state after the kill", after, before)
+            verify_past(cl, model, stored[1::3] + stored[-2:], "after the kill")
             check("deployments after the kill",
                   [cl.call("GET /deployments/{id}", "GET", f"/deployments/{d}", OPS)[1]
                    for d in ids[:40]], deps_before)
@@ -909,18 +1143,19 @@ def entry_release(pkg, version, day, rng=None):
 
 def report(startup, plans, export_bytes):
     print()
-    print(f"{'endpoint':32} {'calls':>6} {'mean ms':>8} {'p95 ms':>8} {'max ms':>8}  verdict")
+    print(f"{'endpoint':36} {'calls':>6} {'mean ms':>8} {'p95 ms':>8} {'max ms':>8}  verdict")
     worst = 0.0
     for label in sorted(timings):
         xs = sorted(timings[label])
         p95 = xs[min(len(xs) - 1, int(len(xs) * 0.95))]
         mx = xs[-1]
-        limit = RESET_LIMIT if "/_test/" in label else LIMIT
+        limit = RESET_LIMIT if "/_test/" in label else AS_OF_LIMIT if "as_of" in label else LIMIT
         worst = max(worst, mx / limit)
-        verdict = "FAIL" if mx > limit else ("slow" if mx > (WARN if limit == LIMIT else 5) else "ok")
+        verdict = "FAIL" if mx > limit else ("slow" if mx > (WARN if limit == LIMIT else
+                                                             limit / 2) else "ok")
         if verdict == "FAIL":
             fail(f"{label}: slowest answer {mx:.2f} s against a {limit:.0f} s limit")
-        print(f"{label:32} {len(xs):>6} {statistics.mean(xs) * 1000:>8.1f} {p95 * 1000:>8.1f} "
+        print(f"{label:36} {len(xs):>6} {statistics.mean(xs) * 1000:>8.1f} {p95 * 1000:>8.1f} "
               f"{mx * 1000:>8.1f}  {verdict}")
     print()
     for name, took in startup.items():
