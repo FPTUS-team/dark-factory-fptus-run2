@@ -1,9 +1,9 @@
 """Measure the planner the way the Exposure score does (participant guide, "The Exposure score").
 
-For each seed a quarter of the stage's simulator (`world_1.make_quarter`) is played twice against
+For each seed a quarter of the stage's simulator (`world_2.make_quarter`) is played twice against
 the service: once with the §14 starting policy (EXPOSURE_PLANNER=start) and once with the planner
 under test (variable unset). The quarter's loss is the §11 loss the simulator keeps; the score of a
-quarter is `held.quarter_score(loss, start_loss)`. Quarters are audited with `world_1.audit`.
+quarter is `held.quarter_score(loss, start_loss)`. Quarters are audited with `world_2.audit`.
 
 Two ways to reach the service:
   --mode http    starts `python -m app` twice (ports from --port, one per policy, separate
@@ -54,18 +54,18 @@ def load_world(kickoff: str):
     sys.path.insert(0, str(pathlib.Path(kickoff) / "challenges" / "exposure" / "test"))
     sys.path.insert(0, str(ROOT))
     import held                                       # pylint: disable=import-error,import-outside-toplevel
-    import world_1                                    # pylint: disable=import-error,import-outside-toplevel
-    return world_1, held
+    import world_2                                    # pylint: disable=import-error,import-outside-toplevel
+    return world_2, held
 
 
 # --- a service in process -------------------------------------------------------------------
 
 class InProcess:
-    """`world_1`'s service interface answered by `app.model.Fleet` directly (no HTTP, no
+    """`world_2`'s service interface answered by `app.model.Fleet` directly (no HTTP, no
     authentication, no retries)."""
 
-    def __init__(self, world_1):
-        self.world = world_1
+    def __init__(self, world_2):
+        self.world = world_2
         self.fleet = None
         self.calls, self.slowest = 0, 0.0
 
@@ -80,6 +80,7 @@ class InProcess:
         if parts == ["exposures"]:
             after = params.get("after")
             out = self.fleet.exposures(
+                ecosystem=params.get("ecosystem") or None,
                 limit=int(params.get("limit", 100)),
                 after=tuple(after.split("/")) if after else None)
         elif parts == ["summary"]:
@@ -101,13 +102,21 @@ class InProcess:
         started = time.monotonic()
         try:
             if parts == ["releases"]:
-                out, status = fleet.release(body["package"], body["version"], body["day"]), 201
+                out, status = fleet.release(body.get("ecosystem", "plain"), body["package"],
+                                            body["version"], body["day"]), 201
             elif parts == ["advisories"]:
-                out, status = fleet.publish(dict(body)), 201
+                out, status = fleet.publish({**body, "ecosystem": body.get("ecosystem", "plain")}), 201
+            elif parts == ["yanks"]:
+                out, status = fleet.yank(body.get("ecosystem", "plain"), body["package"],
+                                         body["version"], body["day"]), 200
+            elif parts == ["freezes"]:
+                out, status = fleet.freeze(body["deployment_id"], body["from"], body["until"],
+                                           body["day"]), 201
             elif parts[0] == "advisories":
                 out, status = fleet.exploited(parts[1], body["day"]), 200
             elif parts[0] == "deployments" and parts[2] == "scans":
-                out, status = fleet.scan(parts[1], body["day"], body["packages"]), 200
+                packages = [{"ecosystem": "plain", **p} for p in body["packages"]]
+                out, status = fleet.scan(parts[1], body["day"], packages), 200
             elif parts[0] == "deployments" and parts[2] == "changes":
                 out, status = fleet.change(parts[1], body["day"], body.get("criticality"),
                                            body.get("windows")), 200
@@ -163,32 +172,32 @@ class Served:
 
 # --- playing a quarter ------------------------------------------------------------------------
 
-def play(world_1, service, quarter: dict) -> dict:
+def play(world_2, service, quarter: dict) -> dict:
     """One quarter played to its end and audited; the loss and the slowest call."""
-    played = world_1.World(quarter, service, 1)
+    played = world_2.World(quarter, service, 2)
     played.play()
-    world_1.audit(played)
+    world_2.audit(played)
     return {"loss": played.result.loss, "slowest": round(service.slowest, 3)}
 
 
-def run_quarter(world_1, mode: str, port: int, seed: int, size: str, policy: str) -> dict:
+def run_quarter(world_2, mode: str, port: int, seed: int, size: str, policy: str) -> dict:
     """Play the quarter of `seed` at `size` under `policy` ("start" or "best")."""
-    quarter = world_1.make_quarter(seed, **SIZES[size])
+    quarter = world_2.make_quarter(seed, **SIZES[size])
     if mode == "inproc":
         old = os.environ.pop("EXPOSURE_PLANNER", None)
         if policy == "start":
             os.environ["EXPOSURE_PLANNER"] = "start"
         try:
-            return play(world_1, InProcess(world_1), quarter)
+            return play(world_2, InProcess(world_2), quarter)
         finally:
             os.environ.pop("EXPOSURE_PLANNER", None)
             if old is not None:
                 os.environ["EXPOSURE_PLANNER"] = old
     served = Served(port, policy)
     try:
-        http = world_1.Http(f"http://127.0.0.1:{port}")
+        http = world_2.Http(f"http://127.0.0.1:{port}")
         try:
-            return play(world_1, http, quarter)
+            return play(world_2, http, quarter)
         finally:
             http.close()
     finally:
