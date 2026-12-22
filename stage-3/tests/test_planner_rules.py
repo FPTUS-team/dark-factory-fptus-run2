@@ -395,3 +395,48 @@ def test_random_fleets_with_requirements_obey_the_rules(policy, seed):
             ups = planner.plan(fleet, day, slots)
             check_rules(fleet, day, slots, ups)
             assert ups == planner.plan(fleet, day, slots)
+
+
+# --- rule 4 has no search budget -------------------------------------------------------------
+
+def decoy_fleet(layers, versions):
+    """x 2.0.0 closes A1 and needs l1 from 2.0.0; every release of l1..l(n-1) from 2.0.0 needs the
+    next package from 2.0.0; every release of the last one needs l1 below 2.0.1.  The only set
+    that closes A1 has l1 at 2.0.0, and a search that tries the newest releases first goes through
+    versions**(layers - 1) sets of the others before it comes to it."""
+    names = [f"l{i}" for i in range(1, layers + 1)]
+    rel = {"x": ["1.0.0", "2.0.0"]}
+    requires = {("plain", "x", "2.0.0"): [{"package": "l1", "range": rng_range("2.0.0", None)}]}
+    for number, name in enumerate(names):
+        rel[name] = ["1.0.0"] + [f"2.0.{k}" for k in range(versions)]
+        for k in range(versions):
+            last = number + 1 == layers
+            requires[("plain", name, f"2.0.{k}")] = [
+                {"package": "l1", "range": rng_range("2.0.0", "2.0.1")} if last
+                else {"package": names[number + 1], "range": rng_range("2.0.0", None)}]
+    packages = {name: "1.0.0" for name in ["x", *names]}
+    return FakeFleet([deployment("d1", packages)], releases(**rel),
+                     [advisory("A1", "x", [rng_range("1.0.0", "2.0.0")], severity=90)],
+                     requires=requires)
+
+
+def test_the_search_for_a_closing_set_never_gives_up():
+    # about 177,000 search nodes, more than any budget the planner once had; the set has 12 upgrades
+    fleet = decoy_fleet(11, 3)
+    ups = planner.plan(fleet, 0, 100)
+    assert {u["package"]: u["version"] for u in ups}["x"] == "2.0.0"
+    assert {u["package"]: u["version"] for u in ups}["l1"] == "2.0.0"
+    check_rules(fleet, 0, 100, ups)
+
+
+def test_a_smaller_decoy_is_closed_by_both_policies(policy):
+    fleet = decoy_fleet(7, 3)
+    ups = planner.plan(fleet, 0, 100)
+    assert "x" in {u["package"] for u in ups}
+    check_rules(fleet, 0, 100, ups)
+
+
+def test_a_set_that_does_not_fit_the_slots_is_not_planned(policy):
+    fleet = decoy_fleet(7, 3)
+    assert planner.plan(fleet, 0, 7) == []                     # it takes 8 slots
+    assert len(planner.plan(fleet, 0, 8)) == 8

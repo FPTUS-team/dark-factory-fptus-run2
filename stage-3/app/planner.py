@@ -50,7 +50,7 @@ PER_START = 2            # bundles kept per (exposure, target version)
 NODES = 30               # search nodes per (exposure, target version) in the main search
 NEGATIVE_FILL = 0        # 1: bundles that lose value fill slots left over, best first (else by weight)
 MEMBERS = 4              # versions of one kind tried before giving up on a bundle
-FILL_NODES = 100000      # search nodes for the whole of the exhaustive fill (rule 4)
+FILL_NODES = 10 ** 12    # not a limit: the exhaustive fill (rule 4) only counts its nodes from here
 
 
 @functools.lru_cache(maxsize=None)
@@ -437,22 +437,35 @@ def plan_start(fleet, day: int, slots: int) -> list[dict]:
                 wants_set.add(number)
         return None
 
+    nowhere: dict[str, set] = {}       # deployment -> sets that led nowhere, for its plan so far
+
     def smallest_set(number: int) -> dict | None:
+        """A set of the fewest upgrades of the exposure's deployment that closes it and that rule
+        3 allows to join the plan: is there one at all (no limit on the search), then the least
+        number of upgrades by letting the size grow."""
         _, deployment_id, advisory_id, at = ranked[number]
         have = chosen.get(deployment_id, {})
         if at in have:
             return None
         targets = closers(deployment_id, advisory_id, at)
-        for size in range(2, 12):
-            best = None
+        memo = nowhere.setdefault(deployment_id, set())
+        anywhere = None
+        for key, text in targets:
+            found = view.solutions(deployment_id, have, {at: (text, key)}, branch=None,
+                                   limit=None, nodes=[FILL_NODES], keep=1, fits=room,
+                                   visited=memo)
+            if found:
+                anywhere = found[0]
+                break
+        if anywhere is None:
+            return None
+        for size in range(2, len(anywhere)):
             for key, text in targets:
-                for found in view.solutions(deployment_id, have, {at: (text, key)}, branch=None,
-                                            limit=size, nodes=2000, keep=50, fits=room):
-                    if best is None or len(found) < len(best):
-                        best = found
-                if best:
-                    return best
-        return None
+                found = view.solutions(deployment_id, have, {at: (text, key)}, branch=None,
+                                       limit=size, nodes=[FILL_NODES], keep=1, fits=room)
+                if found:
+                    return found[0]
+        return anywhere
 
     heap: list[int] = list(range(len(ranked)))     # exposures to look at again, by position
     queued = set(heap)
@@ -462,6 +475,7 @@ def plan_start(fleet, day: int, slots: int) -> list[dict]:
         fresh = taken.price(extra)
         taken.add(extra)
         chosen.setdefault(deployment_id, {}).update(extra)
+        nowhere.pop(deployment_id, None)
         # its requirements may now hold, and a package paid for may now be joined
         dirty = [n for n in by_deployment[deployment_id] if n in wants_set]
         if fresh:
@@ -802,44 +816,54 @@ def _riders(view: _View, plan_sets: dict, slots_used: _Slots) -> None:
 def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
     """Rule 4: while slots are left, add any set of one deployment's upgrades that closes an open
     exposure and fits. The search is exhaustive (each package moves at most once, sets that take
-    more than the slots left are dropped), as the rule is."""
-    budget = [FILL_NODES]
+    more than the slots left are dropped), as the rule is, and has no budget.
+
+    What makes it cheap: exposures are looked at once, in the order of their weight. An exposure
+    that no set closes stays that way, because the slots left only shrink (a set that joins a slot
+    already paid for costs one less, but the slot paid for it took one) and the deployment's
+    other exposures are not affected by the plan of another deployment; only a new upgrade in the
+    same deployment can change it (a requirement it meets, a package it has taken), so only the
+    failed exposures of that deployment are looked at again. Sets that led nowhere are kept
+    between the exposures of a deployment."""
     ranked = sorted((-view.exposure_weight(row), row["deployment_id"], row["advisory_id"],
                      (row["ecosystem"], row["package"]))
                     for row in view.exposures if view.ready(row["deployment_id"]))
-    tried: dict[int, tuple] = {}
-    visited: dict[str, tuple] = {}           # deployment -> (its plan's size, sets that led nowhere)
-    progress = True
-    while progress and taken.used < slots and budget[0] > 0:
-        progress = False
-        for number, (_, deployment_id, advisory_id, at) in enumerate(ranked):
-            have = plan_sets.get(deployment_id, {})
-            stamp = (len(have), len(taken.groups))
-            if at in have or tried.get(number) == stamp:
+    budget = [FILL_NODES]
+    heap = list(range(len(ranked)))
+    queued = set(heap)                       # heap order is the order of weight
+    failed: dict[str, list[int]] = {}
+    nowhere: dict[str, set] = {}             # deployment -> sets that led nowhere
+    while heap and taken.used < slots:
+        number = heapq.heappop(heap)
+        queued.discard(number)
+        _, deployment_id, advisory_id, at = ranked[number]
+        have = plan_sets.get(deployment_id, {})
+        if at in have:
+            continue
+        above = view.running(deployment_id)[at][1]
+        parsed = view.parsed(at[0], view.advisory(advisory_id))
+        found = None
+        for key, text in reversed(view.versions(*at)):
+            if key <= above or covers(parsed, key):
                 continue
-            tried[number] = stamp
-            above = view.running(deployment_id)[at][1]
-            parsed = view.parsed(at[0], view.advisory(advisory_id))
-            for key, text in reversed(view.versions(*at)):
-                if key <= above or covers(parsed, key):
-                    continue
-                if taken.used + taken.price({at: (text, key)}) > slots:
-                    continue
-                size, nowhere = visited.get(deployment_id, (None, None))
-                if size != len(have):
-                    nowhere = set()
-                    visited[deployment_id] = (len(have), nowhere)
-                found = view.solutions(
-                    deployment_id, have, {at: (text, key)}, branch=None, limit=None,
-                    nodes=budget, keep=1, visited=nowhere,
-                    fits=lambda extra: taken.used + taken.price(extra) <= slots)
-                if found:
-                    taken.add(found[0])
-                    plan_sets.setdefault(deployment_id, {}).update(found[0])
-                    progress = True
-                    break
-            if progress or budget[0] <= 0:
+            if taken.used + taken.price({at: (text, key)}) > slots:
+                continue
+            found = view.solutions(
+                deployment_id, have, {at: (text, key)}, branch=None, limit=None,
+                nodes=budget, keep=1, visited=nowhere.setdefault(deployment_id, set()),
+                fits=lambda extra: taken.used + taken.price(extra) <= slots)
+            if found:
                 break
+        if not found:
+            failed.setdefault(deployment_id, []).append(number)
+            continue
+        taken.add(found[0])
+        plan_sets.setdefault(deployment_id, {}).update(found[0])
+        nowhere.pop(deployment_id, None)                 # its plan changed: start afresh
+        for other in failed.pop(deployment_id, ()):
+            if other not in queued:
+                queued.add(other)
+                heapq.heappush(heap, other)
 
 
 def plan_best(fleet, day: int, slots: int) -> list[dict]:
