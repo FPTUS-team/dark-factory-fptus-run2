@@ -14,12 +14,13 @@ class FakeFleet:
     derives the open exposures the way §9 does (opened on `opened_day`)."""
 
     def __init__(self, deployments, releases, advisories, opened=None, yanked=(), frozen=(),
-                 requires=None):
+                 requires=None, accepted=None):
         self._deployments = {d["deployment_id"]: d for d in deployments}
         self._releases = {k: sorted(v, key=lambda t, e=k[0]: versions.key(e, t))
                           for k, v in releases.items()}
         self._advisories = {a["advisory_id"]: a for a in advisories}
         self._opened = opened or {}
+        self._accepted = accepted or {}                         # (deployment_id, advisory_id) -> until
         self._yanked = {(e, p, versions.key(e, v)) for e, p, v in yanked}
         self._frozen = set(frozen)                              # (deployment_id, day)
         # {(ecosystem, package, version): [{"package": name, "range": {"introduced", "fixed"}}]}
@@ -59,6 +60,8 @@ class FakeFleet:
         for deployment_id, deployment in sorted(self._deployments.items()):
             for (ecosystem, package), version in sorted(deployment["packages"].items()):
                 for advisory in self.advisories_of(ecosystem, package):
+                    if advisory.get("withdrawn_day") is not None:     # it exposes nothing
+                        continue
                     if covers(ecosystem, version, advisory["ranges"]):
                         opened = self._opened.get((deployment_id, advisory["advisory_id"]), 0)
                         rows.append({
@@ -67,7 +70,9 @@ class FakeFleet:
                             "package": package, "version": version, "opened_day": opened,
                             "fix_by": opened + fix_days(advisory["severity"]),
                             "exploited": advisory["exploited_day"] is not None,
-                            "overdue": False})
+                            "overdue": False,
+                            "accepted_until": self._accepted.get(
+                                (deployment_id, advisory["advisory_id"]))})
         rows.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
         return rows
 
@@ -177,6 +182,8 @@ def check_rules(fleet, day, slots, upgrades):
         for row in fleet.open_exposures():
             dep = deployments[row["deployment_id"]]
             eco, pkg = row["ecosystem"], row["package"]
+            if row.get("accepted_until") is not None:             # stage 4: not counted
+                continue
             if (row["deployment_id"], eco, pkg) in done or day % 7 not in dep["windows"] \
                     or fleet.frozen(row["deployment_id"], day):
                 continue

@@ -1,5 +1,6 @@
 """The patch planner: which upgrades to make on a day (stage-1 §1 rules 3 and 4, §10, §11, §14;
-stage-2 "Plans", "Yanked releases", "Freezes"; stage-3 "Requirements" and "Plans").
+stage-2 "Plans", "Yanked releases", "Freezes"; stage-3 "Requirements" and "Plans"; stage-4
+"Accepted risk", "Amendments and withdrawals").
 
 `plan(fleet, day, slots)` reads the fleet only through the planner view (`planning_deployments`,
 `open_exposures`, `advisory_record`, `advisories_of`, `installable`, `frozen`, `requires_of`) and
@@ -69,7 +70,7 @@ def bounds(ecosystem: str, ranges: list[dict]) -> tuple:
 def covers(parsed: tuple, at) -> bool:
     """Whether the version key `at` lies inside the parsed ranges."""
     for low, high in parsed:
-        if (low is None or at >= low) and (high is None or at < high):
+        if (low is None or not at < low) and (high is None or at < high):
             return True
     return False
 
@@ -110,7 +111,9 @@ class _View:
     def __init__(self, fleet, day: int):
         self.fleet, self.day = fleet, day
         self.deployments = {d["deployment_id"]: d for d in fleet.planning_deployments()}
-        self.exposures = fleet.open_exposures()
+        # an exposure its team has accepted for the day weighs nothing and rule 4 does not count it
+        self.exposures = [row for row in fleet.open_exposures()
+                          if row.get("accepted_until") is None]
         self._running: dict[str, dict] = {}
         self._ready: dict[str, bool] = {}
         self._advisories: dict[str, dict] = {}
@@ -176,8 +179,9 @@ class _View:
     def advisories_of(self, ecosystem: str, package: str) -> list[dict]:
         """Every advisory of the package, cached."""
         if (ecosystem, package) not in self._by_package:
-            self._by_package[(ecosystem, package)] = list(
-                self.fleet.advisories_of(ecosystem, package))
+            self._by_package[(ecosystem, package)] = [      # a withdrawn advisory exposes nothing
+                a for a in self.fleet.advisories_of(ecosystem, package)
+                if a.get("withdrawn_day") is None]
         return self._by_package[(ecosystem, package)]
 
     def versions(self, ecosystem: str, package: str) -> list[tuple]:
@@ -281,8 +285,22 @@ class _View:
                     found = self.needs(at, text, key)
                 if not found and at not in holders:
                     return None
-        for problem in self._broken(running, holders, moved):
-            return problem
+        look = set(moved)
+        for at in moved:
+            if at in holders:
+                look.update(holders[at])
+        for at in sorted(look) if len(look) > 1 else look:
+            text, key = moved[at] if at in moved else running[at]
+            found = cache.get((at, key))
+            if found is None:
+                found = self.needs(at, text, key)
+            if found:
+                inside = at in moved
+                for dep, need in found:
+                    if inside or dep in moved:
+                        there = moved[dep] if dep in moved else running.get(dep)
+                        if there is None or not covers(need, there[1]):
+                            return at, dep, need
         return None
 
     def broken(self, deployment_id: str, moved: dict) -> list:
@@ -310,23 +328,6 @@ class _View:
                     for dep, need in cache[(holder, running[holder][1])]:
                         if dep == at and not covers(need, key):
                             yield holder, dep, need
-
-    def _broken(self, running: dict, holders: dict, moved: dict):
-        cache = self._needs
-        look = set(moved)
-        for at in moved:
-            if at in holders:
-                look.update(holders[at])
-        for at in sorted(look) if len(look) > 1 else look:
-            text, key = moved[at] if at in moved else running[at]
-            found = cache.get((at, key))
-            if found is None:
-                found = self.needs(at, text, key)
-            for dep, need in found:
-                if at in moved or dep in moved:
-                    there = moved[dep] if dep in moved else running.get(dep)
-                    if there is None or not covers(need, there[1]):
-                        yield at, dep, need
 
     def signature(self, at: tuple, text: str, key) -> tuple:
         """What the search for a set of upgrades can tell versions of a package apart by: what the
@@ -363,7 +364,7 @@ class _View:
         found = self._newer.get((at, above))
         if found is None:
             found = self._newer[(at, above)] = [
-                (k, v) for k, v in reversed(self.versions(*at)) if k > above]
+                (k, v) for k, v in reversed(self.versions(*at)) if above < k]
         return found
 
     def _fresh(self, tried: set, deployment_id: str, option: tuple, price) -> bool:
@@ -528,7 +529,7 @@ def plan_start(fleet, day: int, slots: int) -> list[dict]:
             parsed = view.parsed(at[0], view.advisory(advisory_id))
             found = closer_cache[(at, above, advisory_id)] = [
                 (key, text) for key, text in view.versions(*at)
-                if key > above and not covers(parsed, key)]
+                if above < key and not covers(parsed, key)]
         return found
 
     def room(extra: dict) -> bool:
@@ -721,7 +722,7 @@ class _Site:  # pylint: disable=too-few-public-methods
                 waiting = frozenset(
                     aid for aid in held
                     if view.day - view.advisory(aid)["published_day"] <= PENDING_DAYS
-                    and not any(k > was and aid not in c for k, _, c in view.candidates(*at)))
+                    and not any(was < k and aid not in c for k, _, c in view.candidates(*at)))
             found = self._prep[at] = (lost, frozenset(held), waiting)
         return found
 
@@ -788,7 +789,7 @@ def _bundles(view: _View, sites: dict) -> list[_Bundle]:
             lost, held, pending = site.prepared(at)
             best = None                                   # the best plain upgrade with no mending
             for members in view.classes(*at):
-                if members[0][0] <= was:
+                if not was < members[0][0]:
                     break                                 # the kinds go by their newest version
                 after = members[0][2]
                 closed = held - after
@@ -796,7 +797,7 @@ def _bundles(view: _View, sites: dict) -> list[_Bundle]:
                     continue                              # closes nothing
                 saved = math.fsum([lost[aid] for aid in closed])   # exact: the order of a set is not fixed
                 for key, text, _ in members[:MEMBERS]:
-                    if key <= was:
+                    if not was < key:
                         break
                     start = {at: (text, key)}
                     if view.violation(deployment_id, start) is None:
@@ -952,6 +953,10 @@ def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
                      (row["ecosystem"], row["package"]))
                     for row in view.exposures if view.ready(row["deployment_id"]))
     budget = [FILL_NODES]
+
+    def fits(extra: dict) -> bool:             # a set never takes more slots than it has upgrades
+        return taken.used + len(extra) <= slots or taken.used + taken.price(extra) <= slots
+
     heap = list(range(len(ranked)))
     queued = set(heap)                       # heap order is the order of weight
     failed: dict[str, list[int]] = {}
@@ -971,14 +976,13 @@ def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
         for key, text in view.newer_versions(at, above):
             if (at, key) in tried or covers(parsed, key):
                 continue
-            if taken.used + taken.price({at: (text, key)}) > slots:
+            if taken.used >= slots and taken.price({at: (text, key)}) + taken.used > slots:
                 continue
             if view._fresh(tried, deployment_id, (at, (key, text)), taken.price):
                 found = view.solutions(
                     deployment_id, have, {at: (text, key)}, branch=None, limit=None,
                     nodes=budget, keep=1, visited=nowhere.setdefault(deployment_id, set()),
-                    fits=lambda extra: taken.used + taken.price(extra) <= slots,
-                    price=taken.price)
+                    fits=fits, price=taken.price)
                 if found:
                     break
             tried.add((at, key))                         # no set leads from this upgrade
