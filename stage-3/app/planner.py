@@ -111,6 +111,7 @@ class _View:
         self._candidates: dict[tuple, list] = {}
         self._classes: dict[tuple, list] = {}
         self._opened: dict[tuple, frozenset] = {}
+        self._newer: dict[tuple, list] = {}
         self._needs: dict[tuple, tuple] = {}
         # a fleet without requirements (a stage-2 model) has none to meet
         self._requires_of = getattr(fleet, "requires_of", lambda *_: [])
@@ -284,23 +285,29 @@ class _View:
         return None
 
     def solutions(self, deployment_id: str, planned: dict, start: dict, *, branch, limit, nodes,
-                  keep, fits=None) -> list[dict]:
+                  keep, fits=None, visited=None) -> list[dict]:
         """Sets of upgrades of the deployment, each holding `start` and the upgrades already
         `planned`, that leave every requirement holding, found by mending a requirement left
         broken: move the required package into its range, or the requiring package to a newer
-        release (each package at most once). Up to `keep` sets in the order found; at most
+        release (each package at most once). `visited`, when given, is shared between calls that look for any
+        set for the same `planned` and that never find a set holding what an earlier one rejected:
+        a set that led nowhere leads nowhere again. Up to `keep` sets in the order found; at most
         `limit` packages and `nodes` search steps; `branch` newest versions tried per move
         (None: all); `fits(extra)` may refuse a set that takes too many slots."""
         base = self.running(deployment_id)
         found: list[dict] = []
-        seen: set = set()
+        seen: set = set() if visited is None else visited
         budget = nodes if isinstance(nodes, list) else [nodes]
 
         def newer(at: tuple, chosen: dict):
             if at in chosen or at in planned or at not in base:
                 return []
             above = base[at][1]
-            return [(k, v) for k, v in reversed(self.versions(*at)) if k > above]
+            found = self._newer.get((at, above))
+            if found is None:
+                found = self._newer[(at, above)] = [
+                    (k, v) for k, v in reversed(self.versions(*at)) if k > above]
+            return found
 
         def search(chosen: dict) -> None:
             if len(found) >= keep or budget[0] <= 0:
@@ -601,14 +608,12 @@ class _Site:  # pylint: disable=too-few-public-methods
             after = view.cover(at[0], at[1], key)
             lost, held, pending = self.prepared(at)
             if held:
-                for aid in held - after:
-                    total += lost[aid]
+                total += math.fsum([lost[aid] for aid in held - after])
                 if pending and not waiting and not pending.isdisjoint(after):
                     waiting = True
             opened = view.opened(at[0], at[1], running[at][1], key)
             if opened:
-                for aid in opened:
-                    total -= self.opens(aid)
+                total -= math.fsum([self.opens(aid) for aid in opened])
         return total, waiting
 
 
@@ -652,7 +657,7 @@ def _bundles(view: _View, sites: dict) -> list[_Bundle]:
                 closed = held - after
                 if not closed:
                     continue                              # closes nothing
-                saved = sum([lost[aid] for aid in closed])
+                saved = math.fsum([lost[aid] for aid in closed])   # exact: the order of a set is not fixed
                 for key, text, _ in members[:MEMBERS]:
                     if key <= was:
                         break
@@ -661,7 +666,7 @@ def _bundles(view: _View, sites: dict) -> list[_Bundle]:
                         value = saved
                         opened = view.opened(at[0], at[1], was, key)
                         if opened:
-                            value -= sum([site.opens(aid) for aid in opened])
+                            value -= math.fsum([site.opens(aid) for aid in opened])
                         value = (value, bool(pending) and not pending.isdisjoint(after))
                         if value[0] <= 0 and not NEGATIVE_FILL:
                             break                         # it would never be taken (_fill, not
@@ -803,6 +808,7 @@ def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
                      (row["ecosystem"], row["package"]))
                     for row in view.exposures if view.ready(row["deployment_id"]))
     tried: dict[int, tuple] = {}
+    visited: dict[str, tuple] = {}           # deployment -> (its plan's size, sets that led nowhere)
     progress = True
     while progress and taken.used < slots and budget[0] > 0:
         progress = False
@@ -819,9 +825,13 @@ def _fill(view: _View, plan_sets: dict, taken: _Slots, slots: int) -> None:
                     continue
                 if taken.used + taken.price({at: (text, key)}) > slots:
                     continue
+                size, nowhere = visited.get(deployment_id, (None, None))
+                if size != len(have):
+                    nowhere = set()
+                    visited[deployment_id] = (len(have), nowhere)
                 found = view.solutions(
                     deployment_id, have, {at: (text, key)}, branch=None, limit=None,
-                    nodes=budget, keep=1,
+                    nodes=budget, keep=1, visited=nowhere,
                     fits=lambda extra: taken.used + taken.price(extra) <= slots)
                 if found:
                     taken.add(found[0])
