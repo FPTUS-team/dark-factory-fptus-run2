@@ -1313,6 +1313,7 @@ def test_an_edited_export_is_422_and_changes_nothing(api):
         cases.append((f"drop {k}", {n: v for n, v in doc.items() if n != k}))
         cases.append((f"{k} as string", {**doc, k: "x"}))
         cases.append((f"{k} as null", {**doc, k: None}))
+    cases.append(("extra key", {**doc, "extra": 1}))
     cases.append(("wrapped", {"doc": doc}))
     for name, edited in cases:
         r = api.call("POST", "/_test/import", body=edited, key=None)
