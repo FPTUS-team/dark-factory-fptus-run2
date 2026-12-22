@@ -14,12 +14,13 @@ class FakeFleet:
     derives the open exposures the way §9 does (opened on `opened_day`)."""
 
     def __init__(self, deployments, releases, advisories, opened=None, yanked=(), frozen=(),
-                 requires=None, accepted=None):
+                 requires=None, accepted=None, plans=None):
         self._deployments = {d["deployment_id"]: d for d in deployments}
         self._releases = {k: sorted(v, key=lambda t, e=k[0]: versions.key(e, t))
                           for k, v in releases.items()}
         self._advisories = {a["advisory_id"]: a for a in advisories}
         self._opened = opened or {}
+        self._plans = plans or {}                               # day -> {"upgrades": [...]}, as the model keeps
         self._accepted = accepted or {}                         # (deployment_id, advisory_id) -> until
         self._yanked = {(e, p, versions.key(e, v)) for e, p, v in yanked}
         self._frozen = set(frozen)                              # (deployment_id, day)

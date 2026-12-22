@@ -50,6 +50,13 @@ MAX_BUNDLE = 4           # most packages a bundle moves in the main search
 BRANCH = 3               # versions tried per mending move in the main search
 PER_START = 2            # bundles kept per (exposure, target version)
 NODES = 30               # search nodes per (exposure, target version) in the main search
+DISC1 = 0.55             # worth of ordering again an upgrade planned yesterday that no scan shows yet
+DISC2 = 0.3              # ... planned two days ago
+DISC3 = 0.15             # ... planned three to LATE_DAYS - 1 days ago (a late report may still come)
+LATE_DAYS = 14           # a scan may be this late: an upgrade older than that did not happen
+DOWN_SCALE = 0.4         # worth of an upgrade for a team whose last plan did not happen at all
+DOWN_MIN = 3             # upgrades of the team in that plan, at least
+DOWN_SHARE = 0.8         # share of them not shown by the scans for the team to be taken as down
 NEGATIVE_FILL = 0        # 1: bundles that lose value fill slots left over, best first (else by weight)
 MEMBERS = 4              # versions of one kind tried before giving up on a bundle
 FILL_NODES = 10 ** 12    # not a limit: the exhaustive fill (rule 4) only counts its nodes from here
@@ -133,7 +140,66 @@ class _View:
         self._requires_of = getattr(fleet, "requires_of", lambda *_: [])
         self._holders: dict[str, dict] = {}
         self._holders_any: dict[str, bool] = {}
+        self._outstanding: dict | None = None
+        self._down: set | None = None
         self._by_deployment: dict[str, list] | None = None
+
+    def outstanding(self) -> dict:
+        """{(deployment, package): (first day it was planned, newest version key planned)} for the
+        upgrades of the last LATE_DAYS plans that the service's scans do not show yet: they failed,
+        or their report is late. Read from the plans the fleet has made (stage 4, "Late scans",
+        "Upgrades that fail")."""
+        if self._outstanding is None:
+            found: dict = {}
+            made = getattr(self.fleet, "_plans", None) or {}
+            for plan_day in sorted(made):
+                if not self.day - LATE_DAYS <= plan_day < self.day:
+                    continue
+                for up in made[plan_day]["upgrades"]:
+                    deployment_id = up["deployment_id"]
+                    if deployment_id not in self.deployments:
+                        continue
+                    at = (up["ecosystem"], up["package"])
+                    here = self.running(deployment_id).get(at)
+                    planned = vkey(at[0], up["version"])
+                    if here is not None and here[1] < planned:
+                        first, newest = found.get((deployment_id, at), (plan_day, planned))
+                        found[(deployment_id, at)] = (min(first, plan_day), max(newest, planned))
+            self._outstanding = found
+        return self._outstanding
+
+    def down(self, team_id: str) -> bool:
+        """Whether the last plan's upgrades for the team's deployments mostly did not show: the
+        team is not carrying plans out (stage 4, "Upgrades that fail"), and may not for days."""
+        if self._down is None:
+            self._down = set()
+            made = getattr(self.fleet, "_plans", None) or {}
+            before = [d for d in made if d < self.day]
+            if before and DOWN_SCALE < 1.0:
+                last = max(before)
+                if self.day - last <= 2:
+                    count: dict[str, list] = {}
+                    for up in made[last]["upgrades"]:
+                        deployment = self.deployments.get(up["deployment_id"])
+                        here = self.running(up["deployment_id"]).get((up["ecosystem"], up["package"])) \
+                            if deployment else None
+                        if here is None:
+                            continue
+                        row = count.setdefault(deployment["team_id"], [0, 0])
+                        row[0] += 1
+                        row[1] += here[1] < vkey(up["ecosystem"], up["version"])
+                    self._down = {t for t, (n, k) in count.items()
+                                  if n >= DOWN_MIN and k >= DOWN_SHARE * n}
+        return team_id in self._down
+
+    def discount(self, deployment_id: str, at: tuple, key) -> float:
+        """How much an upgrade to `key` is worth, as a share: less when an upgrade to it was
+        ordered and has not shown (it may be on its way)."""
+        found = self.outstanding().get((deployment_id, at))
+        if found is None or key > found[1]:
+            return 1.0
+        age = self.day - found[0]
+        return DISC1 if age <= 1 else DISC2 if age == 2 else DISC3
 
     def running(self, deployment_id: str) -> dict:
         """What the deployment runs: {(ecosystem, package): (text, key)}."""
@@ -699,6 +765,7 @@ class _Site:  # pylint: disable=too-few-public-methods
         self.criticality = deployment["criticality"]
         self.horizon = max(MIN_HORIZON, round(WAIT_SCALE * _wait(deployment["windows"],
                                                                    view.day)) + EXTRA_WAIT)
+        self.scale = DOWN_SCALE if view.down(deployment["team_id"]) else 1.0
         self._prep: dict[tuple, tuple] = {}
         self._opens: dict[str, float] = {}
         self.held: dict[tuple, dict] = {}            # package -> {advisory id: exposure row}
@@ -745,13 +812,15 @@ class _Site:  # pylint: disable=too-few-public-methods
         for at, (_, key) in moved.items():
             after = view.cover(at[0], at[1], key)
             lost, held, pending = self.prepared(at)
+            part = 0.0
             if held:
-                total += math.fsum([lost[aid] for aid in held - after])
+                part += math.fsum([lost[aid] for aid in held - after])
                 if pending and not waiting and not pending.isdisjoint(after):
                     waiting = True
             opened = view.opened(at[0], at[1], running[at][1], key)
             if opened:
-                total -= math.fsum([self.opens(aid) for aid in opened])
+                part -= math.fsum([self.opens(aid) for aid in opened])
+            total += part * view.discount(self.deployment_id, at, key) * self.scale
         return total, waiting
 
 
@@ -805,6 +874,7 @@ def _bundles(view: _View, sites: dict) -> list[_Bundle]:
                         opened = view.opened(at[0], at[1], was, key)
                         if opened:
                             value -= math.fsum([site.opens(aid) for aid in opened])
+                        value *= view.discount(deployment_id, at, key) * site.scale
                         value = (value, bool(pending) and not pending.isdisjoint(after))
                         if value[0] <= 0 and not NEGATIVE_FILL:
                             break                         # it would never be taken (_fill, not
