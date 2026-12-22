@@ -144,7 +144,7 @@ def test_a_release_with_requires_follows_the_checked_order(api):
     expect(api.post(FEED, "/releases", dict(body, requires=[]), key="k1"), 409,
            "idempotency_key_reuse")
     expect(api.post(FEED, "/releases", body, key="k2"), 409, "already_released")
-    expect(api.post(FEED, "/releases", dict(body, day=1, version="1.0.0+b"), key="k3"), 409,
+    expect(api.post(FEED, "/releases", dict(body, day=3, version="1.0.0+b"), key="k3"), 409,
            "already_released")        # the same version again: the first one stays as it was
     expect(api.post(FEED, "/releases", dict(body, day=1, version="1.0.1"), key="k4"), 409,
            "stale_time")
@@ -476,8 +476,20 @@ def test_the_closing_set_is_per_deployment(api):
     sh = Shadow()
     bundle(api, sh)
     sh.scan(api, "d2", 1, **{"wren/libz": "1.0.0"})            # d2 has only libz
+    # three slots: libz 2.0.0 for d2 may take one and leave too few for d3's set (libz 1.1.0,
+    # api 2.0.0, worker 2.0.0), or the set may take all three; the plan must satisfy rules 3 and 4
     plan = expect(api.plan(0 + 7, 3), 201).body["plan"]
     assert sh.check(api, 7, 3, plan["upgrades"]) == []
+
+
+def test_a_deployments_closing_set_is_taken_when_the_slots_allow_it(api):
+    sh = Shadow()
+    bundle(api, sh)
+    sh.scan(api, "d2", 1, **{"wren/libz": "1.0.0"})            # d2 has only libz
+    # five slots: libz 2.0.0 for d2 (one), and d3's set of three (libz 1.1.0, api 2.0.0,
+    # worker 2.0.0) fit together, so rule 4 puts d3's upgrades in the plan
+    plan = expect(api.plan(7, 5), 201).body["plan"]
+    assert sh.check(api, 7, 5, plan["upgrades"]) == []
     assert any(u["deployment_id"] == "d3" for u in plan["upgrades"])
 
 

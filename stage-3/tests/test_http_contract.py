@@ -1327,9 +1327,9 @@ def build_history(api):
     api.scan("d1", 5, {"libz": "1.0.0", "libq": "2.0.0", "heron/libh": "2.0.0",
                        "crane/libc": "0:1.0-01", "wren/libw": "1.0.0-rc.1+x",
                        "wren/wapi": "1.0.0"})
-    api.scan("d3", 6, {"wren/libw": "1.0.0-rc.1", "wren/wapi": "2.0.0"})
     api.yank("libh", "2.1.0", 5, ecosystem="heron", key="yank-key")
     api.freeze("d2", 20, 25, 5, token=T2, key="freeze-key")
+    api.scan("d3", 6, {"wren/libw": "1.0.0-rc.1", "wren/wapi": "2.0.0"})
     api.post(OPS, "/tokens", {"role": "feed", "token": "feed-2", "day": 6}, key="tok-key")
     api.post(OPS, "/tokens", {"team_id": "t1", "token": "t1-2", "day": 6})
     api.plan(7, 3, key="plan-key")
