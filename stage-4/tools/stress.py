@@ -1,4 +1,4 @@
-"""Stage-3 load test at the largest volume the spec allows.
+"""Stage-4 load test at the largest volume the spec allows.
 
 20 teams, 300 deployments, 100 packages (each in one of the four ecosystems), 3,000 releases
 (about half of them requiring one to three packages of their ecosystem), 600 advisories, 30
@@ -11,6 +11,15 @@ also after the concurrent requests, after an export and import, and after a kill
 against 0.1 s.  It records the slowest response per endpoint against the 1 s limit, fires 50
 concurrent requests and checks every answer, then kills the service without a shutdown and times
 its start to the first healthy response (limit 60 s).
+
+Stage 4 adds amendments and withdrawals of advisories, exploit flags with `since`, scans that
+arrive up to 14 days late (and the 409 stale_time of 15), acceptances (and their refusals), and
+teams that fail to carry out 1 upgrade in 10.  The model keeps an account of the exposures that
+follows the requests, and a second one that replays the requests by moment (day, then the order
+accepted) for a past day and for `known`; every `as_of` read is compared with the replay, every
+end of day with what it showed when it was read with `known` equal to that day, and reads made
+with `known` before the highest day are kept and read again after more days, after the
+concurrent requests, an export and import and a kill (they must not change).
 
     python tools/stress.py [--port N] [--days 180] [--seed 1] [--url http://host:port]
 
@@ -265,6 +274,7 @@ class Client:
         self.http = httpx.Client(base_url=url, timeout=httpx.Timeout(LIMIT, connect=5.0),
                                  limits=httpx.Limits(max_connections=80))
         self.slow = httpx.Client(base_url=url, timeout=RESET_LIMIT)
+        self.tick = None            # told of the day of every request the service accepted
 
     def call(self, label, method, path, token=None, body=None, key=None, params=None, raw=None):
         head = {}
@@ -291,9 +301,15 @@ class Client:
         with lock:
             timings.setdefault(label, []).append(took)
         try:
-            return r.status_code, r.json()
+            answer = r.json()
         except ValueError:
-            return r.status_code, None
+            answer = None
+        if (self.tick is not None and method == "POST" and not path.startswith("/_test")
+                and r.status_code in (200, 201) and isinstance(body, dict)
+                and type(body.get("day")) is int):
+            with lock:
+                self.tick(body["day"])
+        return r.status_code, answer
 
 
 # ------------------------------------------------------------------------------ model
@@ -305,6 +321,17 @@ class Oracle:
     def __init__(self, reset):
         self.deps = {d["deployment_id"]: dict(d, running={}, freezes=[], last_scan=None)
                      for d in reset["deployments"]}
+        self.scans = {d: [] for d in self.deps}          # (day, seq, packages), by (day, seq)
+        self.crit_hist = {d: [(0, v["criticality"])] for d, v in self.deps.items()}
+        self.win_hist = {d: [(0, list(v["windows"]))] for d, v in self.deps.items()}
+        self.revs: dict[str, list] = {}                  # advisory -> [(day, seq, ranges, severity)]
+        self.gone: dict[str, tuple] = {}                 # advisory -> (day, seq)
+        self.flags: dict[str, tuple] = {}                # advisory -> (seq, exploited_day)
+        self.acc: dict[tuple, list] = {}                 # (deployment, advisory) -> [(from, until, seq)]
+        self.seq = 0                                     # requests accepted so far
+        self.high = 0                                    # the highest accepted day
+        self.highs: list[tuple] = []                     # (day, seq) each time the highest rose
+        self.kept: dict[tuple, tuple] = {}               # (as_of, known) -> what it showed
         self.released: dict[tuple, list[str]] = {}       # package -> texts, oldest first
         self.yanked: dict[tuple, set] = {}
         self.adv: dict[str, dict] = {}
@@ -337,21 +364,23 @@ class Oracle:
         """For each package a deployment runs, the sorted names of the top-level packages that
         reach it (a top-level package is one no other run package requires)."""
         if dep_id not in self.vias:
-            running = self.deps[dep_id]["running"]
-            edges = {k: [n for n, _ in self.needs(k, v) if n in running]
-                     for k, v in running.items()}
-            required = {n for found in edges.values() for n in found}
-            via = {k: set() for k in running}
-            for top in sorted(set(running) - required):
-                seen, stack = set(), [top]
-                while stack:
-                    k = stack.pop()
-                    if k not in seen:
-                        seen.add(k)
-                        via[k].add(top[1])
-                        stack.extend(edges[k])
-            self.vias[dep_id] = {k: sorted(names) for k, names in via.items()}
+            self.vias[dep_id] = self.via_of(self.deps[dep_id]["running"])
         return self.vias[dep_id]
+
+    def via_of(self, running):
+        edges = {k: [n for n, _ in self.needs(k, v) if n in running]
+                 for k, v in running.items()}
+        required = {n for found in edges.values() for n in found}
+        via = {k: set() for k in running}
+        for top in sorted(set(running) - required):
+            seen, stack = set(), [top]
+            while stack:
+                k = stack.pop()
+                if k not in seen:
+                    seen.add(k)
+                    via[k].add(top[1])
+                    stack.extend(edges[k])
+        return {k: sorted(names) for k, names in via.items()}
 
     def yank(self, pkg, text):
         self.yanked.setdefault(pkg, set()).add(text)
@@ -367,24 +396,126 @@ class Oracle:
     def fix_days(sev):
         return 7 if sev >= 90 else 30 if sev >= 70 else 90 if sev >= 40 else 180
 
+    # ---- what the service has accepted, in order
+    def tick(self, day):
+        """One more accepted request, of day `day`."""
+        self.seq += 1
+        if day > self.high:
+            self.high = day
+            self.highs.append((day, self.seq))
+        self.day = self.high
+
+    def cutoff(self, known):
+        """Requests with a sequence below this are the ones `known` lets be seen."""
+        if known is None:
+            return float("inf")
+        return next((seq for day, seq in self.highs if day > known), float("inf"))
+
+    def record(self, aid):
+        a = self.adv[aid]
+        return {"advisory_id": aid, "ecosystem": a["ecosystem"], "package": a["package"],
+                "ranges": a["ranges"], "severity": a["severity"], "likelihood": a["likelihood"],
+                "published_day": a["published_day"], "exploited_day": a["exploited_day"],
+                "amended_day": a.get("amended_day"), "withdrawn_day": a.get("withdrawn_day")}
+
+    def live(self):
+        return sorted(aid for aid, a in self.adv.items() if not a.get("gone"))
+
     def publish(self, a, day):
         pkg = (a["ecosystem"], a["package"])
-        self.adv[a["advisory_id"]] = dict(a, exploited_day=None)
+        self.adv[a["advisory_id"]] = dict(a, exploited_day=None, published_day=day)
+        self.revs[a["advisory_id"]] = [(day, self.seq, a["ranges"], a["severity"])]
         self.by_pkg.setdefault(pkg, []).append(a["advisory_id"])
         for dep_id, d in self.deps.items():
             v = d["running"].get(pkg)
             if v is not None and inside(pkg[0], v, a["ranges"]):
                 self.open[(dep_id, a["advisory_id"])] = [day, day + self.fix_days(a["severity"])]
 
+    def amend(self, aid, day, ranges=None, severity=None):
+        a = self.adv[aid]
+        if ranges is not None:
+            a["ranges"] = ranges
+        if severity is not None:
+            a["severity"] = severity
+        a["amended_day"] = day
+        self.revs[aid].append((day, self.seq, a["ranges"], a["severity"]))
+        pkg = (a["ecosystem"], a["package"])
+        for dep_id, d in self.deps.items():
+            v = d["running"].get(pkg)
+            holds = v is not None and inside(pkg[0], v, a["ranges"])
+            if holds and (dep_id, aid) not in self.open:
+                self.open[(dep_id, aid)] = [day, day + self.fix_days(a["severity"])]
+            elif not holds:
+                self.open.pop((dep_id, aid), None)
+        for key, entry_ in self.open.items():
+            if key[1] == aid:
+                entry_[1] = entry_[0] + self.fix_days(a["severity"])
+
+    def withdraw(self, aid, day):
+        a = self.adv[aid]
+        a["gone"], a["withdrawn_day"] = True, day
+        self.gone[aid] = (day, self.seq)
+        for key in [k for k in self.open if k[1] == aid]:
+            del self.open[key]
+
+    def exploit(self, aid, day, since=None):
+        self.adv[aid]["exploited_day"] = day if since is None else since
+        self.flags[aid] = (self.seq, self.adv[aid]["exploited_day"])
+
+    def accept(self, dep_id, aid, frm, until):
+        self.acc.setdefault((dep_id, aid), []).append((frm, until, self.seq))
+
+    def accepted_until(self, dep_id, aid, day, cutoff=float("inf")):
+        best = None
+        for frm, until, seq in self.acc.get((dep_id, aid), ()):
+            if seq < cutoff and frm <= day <= until and (best is None or until > best):
+                best = until
+        return best
+
+    def change(self, dep_id, day, criticality=None, windows=None):
+        d = self.deps[dep_id]
+        if criticality is not None:
+            d["criticality"] = criticality
+            self.crit_hist[dep_id].append((day, criticality))
+        if windows is not None:
+            d["windows"] = windows
+            self.win_hist[dep_id].append((day, list(windows)))
+
+    @staticmethod
+    def at_day(history, day):
+        found = history[0][1]
+        for when, value in history:
+            if when <= day:
+                found = value
+        return found
+
     def scan(self, dep_id, packages, day):
         d = self.deps[dep_id]
-        d["running"] = dict(packages)
-        d["last_scan"] = day
+        late = day < self.high
+        entry_ = (day, self.seq, dict(packages))
+        scans = self.scans[dep_id]
+        i = len(scans)
+        while i and scans[i - 1][0] > day:
+            i -= 1
+        scans.insert(i, entry_)
+        d["running"] = dict(scans[-1][2])
+        d["last_scan"] = scans[-1][0]
         self.vias.pop(dep_id, None)
+        if late:
+            opened, _ = self.replay_dep(dep_id, float("inf"), float("inf"))
+            for key in [k for k in self.open if k[0] == dep_id and k[1] not in opened]:
+                del self.open[key]
+            for aid, when in opened.items():
+                if (dep_id, aid) not in self.open:
+                    self.open[(dep_id, aid)] = [when, when + self.fix_days(self.adv[aid]["severity"])]
+                else:
+                    self.open[(dep_id, aid)][0] = when
+                    self.open[(dep_id, aid)][1] = when + self.fix_days(self.adv[aid]["severity"])
+            return
         held = set()
         for pkg, ver in packages.items():
             for aid in self.by_pkg.get(pkg, ()):
-                if inside(pkg[0], ver, self.adv[aid]["ranges"]):
+                if not self.adv[aid].get("gone") and inside(pkg[0], ver, self.adv[aid]["ranges"]):
                     held.add(aid)
         for key in [k for k in self.open if k[0] == dep_id and k[1] not in held]:
             del self.open[key]
@@ -392,8 +523,100 @@ class Oracle:
             if (dep_id, aid) not in self.open:
                 self.open[(dep_id, aid)] = [day, day + self.fix_days(self.adv[aid]["severity"])]
 
+    # ---- the moments, replayed from the requests
+    def replay_dep(self, dep_id, as_of, cutoff):
+        """What a deployment was exposed to at the end of day `as_of`, as far as the requests
+        before `cutoff` said: {advisory: opened day}, and what it ran."""
+        scans = [s for s in self.scans[dep_id] if s[0] <= as_of and s[1] < cutoff]
+        ever = {pkg for s in scans for pkg in s[2]}
+        events = [(s[0], s[1], "scan", None, s[2]) for s in scans]
+        watch: dict[tuple, list] = {}
+        for pkg in ever:
+            for aid in self.by_pkg.get(pkg, ()):
+                watch.setdefault(pkg, []).append(aid)
+                for day, seq, ranges, _ in self.revs[aid]:
+                    if day <= as_of and seq < cutoff:
+                        events.append((day, seq, "revision", aid, ranges))
+                if aid in self.gone and self.gone[aid][0] <= as_of and self.gone[aid][1] < cutoff:
+                    events.append((self.gone[aid][0], self.gone[aid][1], "withdrawal", aid, None))
+        events.sort(key=lambda e: (e[0], e[1]))
+        running: dict = {}
+        ranges_of: dict = {}
+        gone: set = set()
+        opened: dict = {}
+
+        def settle(aid, day):
+            a = self.adv[aid]
+            pkg = (a["ecosystem"], a["package"])
+            version = running.get(pkg)
+            holds = (aid in ranges_of and aid not in gone and version is not None
+                     and inside(pkg[0], version, ranges_of[aid]))
+            if holds and aid not in opened:
+                opened[aid] = day
+            elif not holds:
+                opened.pop(aid, None)
+
+        for day, _, kind, aid, payload in events:
+            if kind == "scan":
+                running = dict(payload)
+                for pkg in set(running) | ever:
+                    for adv_id in watch.get(pkg, ()):
+                        settle(adv_id, day)
+            elif kind == "revision":
+                ranges_of[aid] = payload
+                settle(aid, day)
+            else:
+                gone.add(aid)
+                settle(aid, day)
+        return opened, running
+
+    def sev_at(self, aid, day, cutoff):
+        found = None
+        for rday, seq, _, severity in self.revs[aid]:
+            if rday <= day and seq < cutoff:
+                found = severity
+        return found
+
+    def view_at(self, as_of, known=None):
+        """The rows and the summary of day `as_of` as known at the end of day `known` (None: as
+        known now), worked out from the requests alone."""
+        cutoff = self.cutoff(known)
+        rows, summary = [], {"day": as_of, "open_exposures": 0, "overdue": 0,
+                             "exploited_open": 0, "risk": 0}
+        for dep_id in sorted(self.deps):
+            opened, running = self.replay_dep(dep_id, as_of, cutoff)
+            if not opened:
+                continue
+            via = self.via_of(running)
+            crit = self.at_day(self.crit_hist[dep_id], as_of)
+            for aid in sorted(opened):
+                a = self.adv[aid]
+                key = (a["ecosystem"], a["package"])
+                severity = self.sev_at(aid, as_of, cutoff)
+                fix_by = opened[aid] + self.fix_days(severity)
+                flag = self.flags.get(aid)
+                exploited = flag is not None and flag[0] < cutoff and flag[1] <= as_of
+                until = self.accepted_until(dep_id, aid, as_of, cutoff)
+                late = as_of > fix_by and until is None
+                rows.append({"deployment_id": dep_id, "advisory_id": aid,
+                             "ecosystem": a["ecosystem"], "package": a["package"],
+                             "version": running[key], "via": via[key],
+                             "opened_day": opened[aid], "fix_by": fix_by, "exploited": exploited,
+                             "overdue": late, "accepted_until": until})
+                summary["open_exposures"] += 1
+                summary["exploited_open"] += exploited
+                if until is None:
+                    summary["overdue"] += late
+                    w = crit * severity
+                    w *= 10 if exploited else 1
+                    w *= 5 if as_of > fix_by else 1
+                    summary["risk"] += w
+        return rows, summary
+
     def weight(self, dep_id, aid, day):
         a, fix_by = self.adv[aid], self.open[(dep_id, aid)][1]
+        if self.accepted_until(dep_id, aid, day) is not None:
+            return 0
         w = self.deps[dep_id]["criticality"] * a["severity"]
         if a["exploited_day"] is not None and a["exploited_day"] <= day:
             w *= 10
@@ -405,7 +628,8 @@ class Oracle:
         s = {"day": self.day, "open_exposures": len(self.open), "overdue": 0,
              "exploited_open": 0, "risk": 0}
         for (dep_id, aid), (_, fix_by) in self.open.items():
-            s["overdue"] += self.day > fix_by
+            if self.accepted_until(dep_id, aid, self.day) is None:
+                s["overdue"] += self.day > fix_by
             s["exploited_open"] += self.adv[aid]["exploited_day"] is not None
             s["risk"] += self.weight(dep_id, aid, self.day)
         return s
@@ -417,19 +641,31 @@ class Oracle:
             if ecosystem is not None and a["ecosystem"] != ecosystem:
                 continue
             key = (a["ecosystem"], a["package"])
+            until = self.accepted_until(dep_id, aid, self.day)
             out.append({"deployment_id": dep_id, "advisory_id": aid, "ecosystem": a["ecosystem"],
                         "package": a["package"], "version": self.deps[dep_id]["running"][key],
                         "via": self.top_levels(dep_id)[key],
                         "opened_day": opened, "fix_by": fix_by,
                         "exploited": a["exploited_day"] is not None,
-                        "overdue": self.day > fix_by})
+                        "overdue": self.day > fix_by and until is None,
+                        "accepted_until": until})
         return out
 
     def freeze_day(self, day, watch):
-        """Remember what the end of `day` looks like, to be read back with as_of."""
-        self.ends[day] = {
-            "summary": self.summary(), "rows": self.rows(),
-            "deployments": {dep_id: self.deployment(dep_id) for dep_id in watch}}
+        """Remember what the end of `day` looks like as it is known now (as_of=day and
+        known=day): nothing that comes later may change it."""
+        self.ends[day] = {"summary": self.summary(), "rows": self.rows()}
+
+    def deployment_at(self, dep_id, as_of):
+        d = self.deps[dep_id]
+        scans = [s for s in self.scans[dep_id] if s[0] <= as_of]
+        running = scans[-1][2] if scans else {}
+        return {"deployment_id": dep_id, "team_id": d["team_id"],
+                "criticality": self.at_day(self.crit_hist[dep_id], as_of),
+                "windows": list(self.at_day(self.win_hist[dep_id], as_of)),
+                "packages": [{"ecosystem": e, "package": p, "version": v}
+                             for (e, p), v in sorted(running.items())],
+                "last_scan_day": scans[-1][0] if scans else None}
 
     def deployment(self, dep_id):
         d = self.deps[dep_id]
@@ -562,6 +798,8 @@ class Oracle:
             if sample is not None and len(keys) > sample:
                 keys = rng.sample(keys, sample)
             for dep_id, aid in keys:
+                if self.accepted_until(dep_id, aid, day) is not None:
+                    continue                                # rule 4 leaves accepted ones off
                 d = self.deps[dep_id]
                 a = self.adv[aid]
                 pkg = (a["ecosystem"], a["package"])
@@ -622,30 +860,91 @@ def verify_state(cl, model, where, deep=True):
         for eco in ECOSYSTEMS:
             check(f"{where}: exposures of {eco}", all_exposures(cl, ecosystem=eco),
                   model.rows(eco))
+        # the incremental account and the one replayed from the requests agree
+        replayed_rows, replayed_summary = model.view_at(model.day)
+        check(f"{where}: replayed summary", replayed_summary, model.summary())
+        if replayed_rows != want:
+            fail(f"{where}: the replayed rows differ from the incremental ones: "
+                 f"{[r for r in replayed_rows if r not in want][:2]} / "
+                 f"{[r for r in want if r not in replayed_rows][:2]}")
 
 
-def verify_past(cl, model, days, where, deep=True):
-    """Read the end of each of `days` back with as_of and compare it with what was recorded then."""
-    for day in days:
+def read_view(cl, as_of, known=None, label="as_of"):
+    params = {"as_of": as_of, **({"known": known} if known is not None else {})}
+    tag = "?as_of&known" if known is not None else "?as_of"
+    status, summary = cl.call(f"GET /summary{tag}", "GET", "/summary", OPS, params=params)
+    if status != 200:
+        fail(f"{label}: summary answered {status}")
+    return all_exposures(cl, **params), summary
+
+
+def compare_view(where, as_of, known, got, want_rows, want_summary):
+    rows, summary = got
+    check(f"{where}: summary as_of {as_of} known {known}", summary, want_summary)
+    if rows != want_rows:
+        extra = [r for r in rows if r not in want_rows][:2]
+        missing = [r for r in want_rows if r not in rows][:2]
+        fail(f"{where}: as_of {as_of} known {known}: {len(rows)} exposures listed, "
+             f"{len(want_rows)} expected; unexpected {extra} missing {missing}")
+
+
+def verify_past(cl, model, days, where, deep=True, replays=2):
+    """Read days back: the end of each as it was known then (it can never change), as it is
+    known now (what late scans said since), and as known some days after."""
+    for position, day in enumerate(days):
         snap = model.ends[day]
-        status, body = cl.call("GET /summary?as_of", "GET", "/summary", OPS, params={"as_of": day})
-        check(f"{where}: summary as_of {day}", body, snap["summary"])
-        got = all_exposures(cl, as_of=day)
-        if got != snap["rows"]:
-            extra = [r for r in got if r not in snap["rows"]][:2]
-            missing = [r for r in snap["rows"] if r not in got][:2]
-            fail(f"{where}: as_of {day}: {len(got)} exposures listed, {len(snap['rows'])} "
-                 f"expected; unexpected {extra} missing {missing}")
-        for dep_id, want in list(snap["deployments"].items())[:None if deep else 4]:
+        compare_view(where, day, day, read_view(cl, day, day), snap["rows"], snap["summary"])
+        if position >= replays:
+            continue
+        rows, summary = model.view_at(day)
+        compare_view(where, day, None, read_view(cl, day), rows, summary)
+        known = min(model.high, day + 9)
+        if known not in (day, model.high):
+            rows, summary = model.view_at(day, known)
+            compare_view(where, day, known, read_view(cl, day, known), rows, summary)
+            model.kept[(day, known)] = (rows, summary)
+        for dep_id in model.watch[:None if deep else 4]:
             status, body = cl.call("GET /deployments/{id}?as_of", "GET",
                                    f"/deployments/{dep_id}", OPS, params={"as_of": day})
             check(f"{where}: deployment {dep_id} as_of {day}", body and body.get("deployment"),
-                  want)
+                  model.deployment_at(dep_id, day))
         if deep and snap["rows"]:
             eco = snap["rows"][len(snap["rows"]) // 2]["ecosystem"]
             check(f"{where}: as_of {day} exposures of {eco}", all_exposures(cl, as_of=day,
+                                                                           known=day,
                                                                            ecosystem=eco),
                   [r for r in snap["rows"] if r["ecosystem"] == eco])
+
+
+def verify_kept(cl, model, where, limit=None):
+    """Reads of the past that were made when a later day existed still show what they showed."""
+    for (as_of, known), (rows, summary) in list(model.kept.items())[:limit]:
+        compare_view(where, as_of, known, read_view(cl, as_of, known), rows, summary)
+
+
+def record_known(cl, model, as_of, known, where):
+    """A read at (as_of, known), against the replay, kept to be read again later."""
+    rows, summary = model.view_at(as_of, known)
+    compare_view(where, as_of, known, read_view(cl, as_of, known), rows, summary)
+    if known < model.high:
+        model.kept[(as_of, known)] = (rows, summary)
+
+
+def refused_known(cl, highest):
+    """`known` outside as_of..highest, not a day, or without as_of: 422 on both endpoints."""
+    for path in ("/exposures", "/summary"):
+        cases = [({"known": 3}, "known without as_of"),
+                 ({"as_of": 5, "known": 4}, "known below as_of"),
+                 ({"as_of": 5, "known": highest + 1}, "known above the highest day"),
+                 ({"as_of": 5, "known": "x"}, "known not a day"),
+                 ({"as_of": 5, "known": "5.0"}, "known not an integer"),
+                 ({"as_of": 5, "known": -1}, "known negative"),
+                 ({"as_of": highest + 1, "known": 5}, "as_of checked first"),
+                 ({"as_of": 5, "known": ""}, "known empty")]
+        for params, what in cases:
+            status, body = cl.call(f"GET {path}?known (refused)", "GET", path, OPS, params=params)
+            check(f"{what} on {path}", (status, body and body["error"]["code"]),
+                  (422, "validation_failed"))
 
 
 def refused_as_of(cl, highest):
@@ -672,9 +971,12 @@ def scan(cl, model, dep_id, running, day, rng=None):
                           SCANNER, body)
     check(f"scan {dep_id}", status, 200)
     if status == 200:
+        model.scan(dep_id, running, day)
+        # what the deployment runs now: a late scan changes it only if no later scan exists
         check(f"scan {dep_id} answer", got["deployment"]["packages"],
-              [{"ecosystem": e, "package": p, "version": v} for (e, p), v in sorted(running.items())])
-    model.scan(dep_id, running, day)
+              model.deployment_packages(dep_id))
+        check(f"scan {dep_id} last_scan_day", got["deployment"]["last_scan_day"],
+              model.deps[dep_id]["last_scan"])
 
 
 def main() -> int:
@@ -694,6 +996,7 @@ def main() -> int:
         status, _ = cl.call("POST /_test/reset", "POST", "/_test/reset", body=reset)
         check("reset status", status, 204)
         model = Oracle(reset)
+        cl.tick = model.tick
         # 100 packages: a name can live in two ecosystems
         packages = [(ECOSYSTEMS[i % 4], f"pkg-{i % 70:03d}") for i in range(100)]
         assert len(set(packages)) == 100
@@ -758,8 +1061,7 @@ def main() -> int:
                 schedule[rng.randrange(args.days)].append((p, v))
 
         # --- advisories: 100 on day 0, 500 over the days
-        def make_advisory(i, day):
-            p = rng.choice(packages)
+        def make_ranges(p):
             vs = sorted(known[p], key=lambda t: vkey(p[0], t))
             ranges = []
             for _ in range(rng.choice([1, 1, 1, 2, 3])):
@@ -771,6 +1073,11 @@ def main() -> int:
                 ranges.append({"introduced": lo, "fixed": hi})
             if not ranges:
                 ranges = [{"introduced": None, "fixed": vs[len(vs) // 2]}]
+            return ranges
+
+        def make_advisory(i, day):
+            p = rng.choice(packages)
+            ranges = make_ranges(p)
             return {"advisory_id": f"ADV-{i:04d}", "ecosystem": p[0], "package": p[1],
                     "ranges": ranges, "severity": rng.randint(0, 100),
                     "likelihood": rng.randint(0, 1000), "day": day}
@@ -801,8 +1108,12 @@ def main() -> int:
 
         ids = sorted(model.deps)
         watch = rng.sample(ids, 12)
+        model.watch = watch
         exploitable: list[str] = []
+        flagged: list[str] = []
+        withdrawn: list[str] = []
         plans_made = 0
+        late_scans = failed_upgrades = accepted_n = 0
         yank_log, freeze_log = [], []
         for day in range(args.days):
             model.day = day
@@ -870,15 +1181,83 @@ def main() -> int:
                 check(f"advisory {a['advisory_id']}", status, 201)
                 model.publish(a, day)
                 exploitable.append(a["advisory_id"])
-                want = dict(a, published_day=day, exploited_day=None)
+                want = dict(a, published_day=day, exploited_day=None, amended_day=None,
+                            withdrawn_day=None)
                 want.pop("day")
                 check("advisory body", got and got.get("advisory"), want)
             if exploitable and rng.random() < 0.35:
                 aid = exploitable.pop(rng.randrange(len(exploitable)))
+                body = {"day": day}
+                if rng.random() < 0.35:
+                    body["since"] = rng.randint(model.adv[aid]["published_day"], day)
                 status, got = cl.call("POST /advisories/{id}/exploited", "POST",
-                                      f"/advisories/{aid}/exploited", FEED, {"day": day})
+                                      f"/advisories/{aid}/exploited", FEED, body)
                 check("exploited", status, 200)
-                model.adv[aid]["exploited_day"] = day
+                if status == 200:
+                    model.exploit(aid, day, body.get("since"))
+                    check("exploited answer", got["advisory"], model.record(aid))
+                    flagged.append(aid)
+            if rng.random() < 0.1 and exploitable:
+                # refused flags change nothing: since after the day, and before publication
+                aid = rng.choice(exploitable)
+                for since, code, want in ((day + 1, "validation_failed", 422),
+                                          (-1, "validation_failed", 422),
+                                          (model.adv[aid]["published_day"] - 1,
+                                           "before_publication", 409)):
+                    if since < 0 and want == 409:
+                        continue
+                    status, got = cl.call("POST /advisories/{id}/exploited (refused)", "POST",
+                                          f"/advisories/{aid}/exploited", FEED,
+                                          {"day": day, "since": since})
+                    check(f"flag with since {since}", (status, got and got["error"]["code"]),
+                          (want, code))
+            if flagged and rng.random() < 0.1:
+                aid = rng.choice(flagged)
+                if not model.adv[aid].get("gone"):
+                    status, got = cl.call("POST /advisories/{id}/exploited (refused)", "POST",
+                                          f"/advisories/{aid}/exploited", FEED, {"day": day})
+                    check("a second flag", (status, got and got["error"]["code"]),
+                          (409, "already_exploited"))
+            # amendments: ranges, severity or both
+            for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
+                live = model.live()
+                if not live:
+                    break
+                aid = rng.choice(live)
+                a = model.adv[aid]
+                body, roll = {"day": day}, rng.random()
+                if roll < 0.35 or roll > 0.8:
+                    body["severity"] = rng.randint(0, 100)
+                if roll >= 0.35:
+                    body["ranges"] = make_ranges((a["ecosystem"], a["package"]))
+                status, got = cl.call("POST /advisories/{id}/amendments", "POST",
+                                      f"/advisories/{aid}/amendments", FEED, body)
+                check(f"amendment of {aid}", status, 200)
+                if status == 200:
+                    model.amend(aid, day, body.get("ranges"), body.get("severity"))
+                    check("amendment answer", got["advisory"], model.record(aid))
+            if rng.random() < 0.15:
+                live = model.live()
+                if live:
+                    aid = rng.choice(live)
+                    status, got = cl.call("POST /advisories/{id}/withdrawal", "POST",
+                                          f"/advisories/{aid}/withdrawal", FEED, {"day": day})
+                    check(f"withdrawal of {aid}", status, 200)
+                    if status == 200:
+                        model.withdraw(aid, day)
+                        check("withdrawal answer", got["advisory"], model.record(aid))
+                        if aid in exploitable:
+                            exploitable.remove(aid)
+                        withdrawn.append(aid)
+            if withdrawn and rng.random() < 0.3:
+                aid = rng.choice(withdrawn)
+                for path, body in ((f"/advisories/{aid}/amendments",
+                                    {"day": day, "severity": 50}),
+                                   (f"/advisories/{aid}/withdrawal", {"day": day}),
+                                   (f"/advisories/{aid}/exploited", {"day": day})):
+                    status, got = cl.call("POST (a withdrawn advisory)", "POST", path, FEED, body)
+                    check(f"{path} of a withdrawn advisory", (status, got and got["error"]["code"]),
+                          (409, "withdrawn"))
             if rng.random() < 0.3:
                 dep_id = rng.choice(ids)
                 change = {"day": day, "criticality": rng.randint(1, 5)}
@@ -887,15 +1266,76 @@ def main() -> int:
                 status, got = cl.call("POST /deployments/{id}/changes", "POST",
                                       f"/deployments/{dep_id}/changes", OPS, change)
                 check("change", status, 200)
-                model.deps[dep_id]["criticality"] = change["criticality"]
-                if "windows" in change:
-                    model.deps[dep_id]["windows"] = change["windows"]
+                model.change(dep_id, day, change["criticality"], change.get("windows"))
             # teams deploying on their own; a yanked release may still be what they report
             for dep_id in rng.sample(ids, 3):
                 running = dict(model.deps[dep_id]["running"])
                 p = rng.choice(sorted(running))
                 running[p] = rng.choice(model.released[p])
                 scan(cl, model, dep_id, running, day, rng)
+            # scans that arrive late: up to 14 days behind the highest day, about one in twelve
+            for _ in range(rng.randint(2, 8)):
+                if day == 0:
+                    break
+                dep_id = rng.choice(ids)
+                then = day - rng.randint(1, min(14, day))
+                before = [s_ for s_ in model.scans[dep_id] if s_[0] <= then]
+                running = dict(before[-1][2] if before else model.deps[dep_id]["running"])
+                for p in rng.sample(sorted(running), 2):
+                    running[p] = rng.choice(model.released[p])
+                scan(cl, model, dep_id, running, then, rng)
+                late_scans += 1
+            if day > 14 and rng.random() < 0.15:
+                # more than 14 days behind: refused, and nothing changes
+                dep_id = rng.choice(ids)
+                status, got = cl.call("POST /deployments/{id}/scans (stale)", "POST",
+                                      f"/deployments/{dep_id}/scans", SCANNER,
+                                      {"day": day - 15, "packages": [
+                                          entry(e, p_, v) for (e, p_), v
+                                          in sorted(model.deps[dep_id]["running"].items())]})
+                check("a scan 15 days behind", (status, got and got["error"]["code"]),
+                      (409, "stale_time"))
+            # acceptances of exposures that have been open a while
+            if model.open and rng.random() < 0.7:
+                keys = sorted(model.open)
+                today = 0
+                for dep_id, aid in rng.sample(keys, min(len(keys), 40)):
+                    if today == 3:
+                        break
+                    opened_ = model.open[(dep_id, aid)][0]
+                    if model.adv[aid]["severity"] >= 40 or day - opened_ < 7 or rng.random() > 0.4:
+                        continue
+                    team_ = model.deps[dep_id]["team_id"]
+                    token = OPS if rng.random() < 0.4 else f"team-token-{team_[4:]}"
+                    until = day + rng.randint(0, 40)
+                    status, got = cl.call("POST /acceptances", "POST", "/acceptances", token,
+                                          {"deployment_id": dep_id, "advisory_id": aid,
+                                           "until": until, "day": day})
+                    check("acceptance", status, 201)
+                    if status == 201:
+                        model.accept(dep_id, aid, day, until)
+                        check("acceptance answer", got, {"acceptance": {
+                            "deployment_id": dep_id, "advisory_id": aid, "from": day,
+                            "until": until}})
+                        accepted_n += 1
+                        today += 1
+            if rng.random() < 0.15:
+                dep_id = rng.choice(ids)
+                team_ = model.deps[dep_id]["team_id"]
+                held = {k[1] for k in model.open if k[0] == dep_id}
+                free = [a_ for a_ in model.adv if a_ not in held]
+                tries = [(OPS, dep_id, "ADV-no-such", day, 409, "not_exposed"),
+                         (OPS, dep_id, rng.choice(free), day, 409, "not_exposed"),
+                         (OPS, "dep-no-such", rng.choice(free), day, 404, "not_found"),
+                         (f"team-token-{(int(team_[4:]) + 1) % 20:02d}", dep_id,
+                          rng.choice(free), day, 404, "not_found"),
+                         (OPS, dep_id, rng.choice(free), day - 1, 422, "validation_failed")]
+                for token, d_, a_, until, want, code in tries:
+                    status, got = cl.call("POST /acceptances (refused)", "POST", "/acceptances",
+                                          token, {"deployment_id": d_, "advisory_id": a_,
+                                                  "until": until, "day": day})
+                    check(f"refused acceptance {d_} {a_}",
+                          (status, got and got["error"]["code"]), (want, code))
             # the plan
             slots = rng.choice([0, 1, 5, 20, 20, 40, 40, 100, 1000])
             status, got = cl.call("POST /plans", "POST", "/plans", OPS,
@@ -913,6 +1353,9 @@ def main() -> int:
                 # the teams carry the upgrades out; the scanner reports each deployment
                 by_dep = {}
                 for u in plan["upgrades"]:
+                    if rng.random() < 0.1:
+                        failed_upgrades += 1            # the team fails to carry this one out
+                        continue
                     by_dep.setdefault(u["deployment_id"], {})[(u.get("ecosystem"), u["package"])] \
                         = u["version"]
                 for dep_id, ups in by_dep.items():
@@ -926,6 +1369,10 @@ def main() -> int:
                 before = sorted(d for d in model.ends if d < day)
                 verify_past(cl, model, rng.sample(before, min(2, len(before))), f"day {day}",
                             deep=False)
+                if day >= 20:
+                    as_of = rng.randint(max(0, day - 20), day - 1)
+                    record_known(cl, model, as_of, rng.randint(as_of, day - 1), f"day {day}")
+                    verify_kept(cl, model, f"day {day}", limit=3)
                 print(f"day {day}: {len(model.open)} open exposures, "
                       f"risk {model.summary()['risk']}, {len(model.ends)} days kept", flush=True)
 
@@ -1084,6 +1531,8 @@ def main() -> int:
         check("as_of the highest day lists now", all_exposures(cl, as_of=args.days),
               model.rows())
         refused_as_of(cl, args.days)
+        refused_known(cl, args.days)
+        verify_kept(cl, model, "after the concurrent requests", limit=8)
 
         # --- the export/import round trip at full size
         status, doc = cl.call("GET /_test/export", "GET", "/_test/export")
@@ -1093,6 +1542,7 @@ def main() -> int:
         check("import status", status, 204)
         verify_state(cl, model, "after export and import")
         verify_past(cl, model, stored[::3] + stored[-2:], "after export and import")
+        verify_kept(cl, model, "after export and import")
 
         # --- kill without a shutdown, time the start
         before = (cl.call("GET /summary", "GET", "/summary", OPS)[1], all_exposures(cl))
@@ -1102,9 +1552,11 @@ def main() -> int:
         if svc.own:
             startup["after kill"] = svc.start()
             cl = Client(svc.url)
+            cl.tick = model.tick
             after = (cl.call("GET /summary", "GET", "/summary", OPS)[1], all_exposures(cl))
             check("state after the kill", after, before)
             verify_past(cl, model, stored[1::3] + stored[-2:], "after the kill")
+            verify_kept(cl, model, "after the kill")
             check("deployments after the kill",
                   [cl.call("GET /deployments/{id}", "GET", f"/deployments/{d}", OPS)[1]
                    for d in ids[:40]], deps_before)
@@ -1128,6 +1580,9 @@ def main() -> int:
                 problems = model.plan_problems(day + 1, 1000, got["plan"]["upgrades"])
                 if problems:
                     fail(f"plan after the kill: {problems[:3]}")
+        print(f"late scans sent: {late_scans}; upgrades the teams failed to carry out: "
+              f"{failed_upgrades}; acceptances: {accepted_n}; withdrawn advisories: "
+              f"{len(withdrawn)}; flagged: {len(flagged)}; reads kept: {len(model.kept)}")
         report(startup, plans_made, size)
     finally:
         svc.close()
